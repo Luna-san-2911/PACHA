@@ -1,6 +1,6 @@
 # PACHA
 
-**Pangenome-aware diploid haplotype consensus from short reads.**
+**Pangenome-aware chromosome level haplotype assembler from short reads.**
 
 PACHA reconstructs two reference-based haplotype FASTAs per sample using a shared pangenome. Build the pangenome automatically from assemblies or supply an existing graph. The first sample creates the index; subsequent samples reuse it.
 
