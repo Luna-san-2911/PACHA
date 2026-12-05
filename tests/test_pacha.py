@@ -52,6 +52,27 @@ class PipelineTests(unittest.TestCase):
             "--poa-length", "--poa-padding", "--min-aln-identity", "--min-mapq",
             "--min-qual", "--min-gq", "--min-depth", "--asm-preset", "--kmer-size"})
 
+    def test_scientific_help_groups(self):
+        parser = p.parser()
+        groups = {group.title: {flag for action in group._group_actions
+                               for flag in action.option_strings}
+                  for group in parser._action_groups}
+        expected = {
+            "Graph pangenome construction": {
+                "--segment-length", "--mapping-identity", "--poa-preset",
+                "--min-match", "--poa-length", "--poa-padding"},
+            "Graph variant calling": {
+                "--min-aln-identity", "--min-mapq", "--min-qual", "--min-gq", "--min-depth"},
+            "VCF-graph pangenome construction": {"--asm-preset", "--kmer-size"},
+        }
+        help_text = parser.format_help()
+        readme = (ROOT / "README.md").read_text()
+        for title, flags in expected.items():
+            with self.subTest(group=title):
+                self.assertEqual(groups[title], flags)
+                self.assertIn(title + ":", help_text)
+                self.assertIn("**" + title + "**", readme)
+
     def test_scientific_defaults_and_overrides(self):
         defaults = dict(segment_length=20000, mapping_identity=90, poa_preset="asm20",
                         min_match=47, poa_length="10000,15000", poa_padding=0.03,
