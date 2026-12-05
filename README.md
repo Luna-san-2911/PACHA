@@ -4,20 +4,19 @@
 
 PACHA reconstructs two reference-based haplotype FASTAs per sample using a shared pangenome. Build the pangenome automatically from assemblies or supply an existing graph. The first sample creates the index; subsequent samples reuse it.
 
-## Complementary workflows
+## Complementary approaches
 
-Graph mode uses read-supported variant calling and phasing. VCF-graph mode uses a fixed haplotype panel for computationally efficient genotyping and phasing at population scale.
+Both modes infer haplotypes from existing pangenome variation; neither discovers novel sequence alleles absent from its pangenome.
 
-```mermaid
-flowchart TD
-    A[Initial haplotype panel] --> B[Graph mode + independent discovery]
-    B --> C{Diversity plateau?}
-    C -->|No| D[Add validated new haplotypes]
-    D --> B
-    C -->|Yes| E[VCF-graph population inference]
-```
+| Feature | Graph (VG + WhatsHap) | VCF-graph (PanGenie) |
+|---|---|---|
+| Evidence | Paired-end read alignments | R1 k-mer counts and panel haplotypes |
+| Genotyping | Read-supported graph traversals (Poisson model) | Haplotype-aware inference (HMM) |
+| Phasing | Read-backed, local phase blocks | Panel-based |
+| Advantage | Flexible traversal inference; less reliance on panel imputation | Efficient inference; can infer genotypes with weak direct evidence |
+| Limitation | Higher expected computational cost; sensitive to mapping and coverage | Dependent on panel representation and informative k-mers |
 
-The current graph mode calls variation represented in the graph, not novel alleles absent from it ([VG variant calling](https://github.com/vgteam/vg/blob/v1.63.1/README.md#calling-variants-using-read-support)). Enrich the panel with independently validated assemblies or phased novel variants; use a new project for each expanded panel.
+Graph mode can infer supported combinations of existing graph alleles beyond individual panel paths. VCF-graph is suited to large populations with a representative haplotype panel. Accuracy and runtime depend on the dataset.
 
 ## Installation
 

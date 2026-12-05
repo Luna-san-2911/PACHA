@@ -145,7 +145,7 @@ def parser():
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--version", action="version", version=f"PACHA {VERSION}")
     inputs = p.add_argument_group("Inputs")
-    inputs.add_argument("--mode", choices=("graph", "vcf-graph"), default="graph", help="Read-supported variant calling (graph) or panel-based genotyping (vcf-graph)")
+    inputs.add_argument("--mode", choices=("graph", "vcf-graph"), default="graph", help="Alignment-based genotyping (graph) or k-mer-based genotyping (vcf-graph)")
     inputs.add_argument("--sample", required=True, help="Sample ID (one diploid individual)")
     # Numeric short options confuse argparse when parsing negative numbers.
     inputs.add_argument("--r1", type=Path, required=True, help="Forward FASTQ (R1)")
