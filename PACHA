@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PACHA: one-command diploid graph-based haplotype inference, locally or on SLURM."""
+"""PACHA: pangenome-aware diploid haplotype consensus from paired-end reads."""
 import argparse
 import contextlib
 import fcntl
@@ -12,12 +12,11 @@ import re
 import shlex
 import shutil
 import signal
-import time
 import subprocess
 import sys
 import tempfile
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 TOOLS = ("pggb", "odgi", "vg", "samtools", "bcftools", "bgzip", "whatshap")
 FASTA = re.compile(r"\.(?:fa|fasta|fna)(?:\.gz)?$", re.I)
 SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -100,7 +99,7 @@ def paired_sample(name, r1, r2):
     return {"name": name, "r1": first, "r2": second}
 
 
-def discover_genomes(directory, reference, validate_all=False):
+def discover_genomes(directory, reference):
     # -ref is an explicit FASTA, whether inside or outside -g. Compare
     # device/inode as well as resolved paths to catch symlinks and hardlinks.
     require(reference is not None, "An explicit -ref FASTA is required")
@@ -128,84 +127,47 @@ def discover_genomes(directory, reference, validate_all=False):
         records.append(ref_record)
     require(len(records) >= 2, "Graph mode requires the reference and at least one additional haplotype FASTA")
     chromosomes = headers(ref_record["path"])
-    # Large panels are validated in parallel by preparation workers instead
-    # of reading every multi-gigabyte FASTA on the login node. An optional
-    # exhaustive header preflight remains available.
-    if validate_all:
-        for i, rec in enumerate(records):
-            if i != ref_index:
-                other = headers(rec["path"])
-                require(set(other) == set(chromosomes),
-                        f"Chromosome names differ in {rec['path']}; missing={sorted(set(chromosomes)-set(other))}, extra={sorted(set(other)-set(chromosomes))}")
+    # Each source FASTA is validated when it is prepared.
     for i, rec in enumerate(records, 1):
         rec["id"] = f"G{i:04d}"
     return records, ref_index, chromosomes
 
 
 def parser():
-    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--version", action="version", version=f"PACHA {VERSION}")
-    p.add_argument("-m", "--mode", choices=("graph", "vcf"), default="graph")
-    p.add_argument("--sample", required=True, help="Sample ID (one diploid individual)")
-    p.add_argument("-1", "--r1", type=Path, required=True, help="Forward paired-end FASTQ")
-    p.add_argument("-2", "--r2", type=Path, required=True, help="Reverse paired-end FASTQ")
-    source = p.add_mutually_exclusive_group(required=True)
+    inputs = p.add_argument_group("Inputs")
+    inputs.add_argument("--sample", required=True, help="Sample ID (one diploid individual)")
+    inputs.add_argument("-1", "--r1", type=Path, required=True, help="Forward paired-end FASTQ")
+    inputs.add_argument("-2", "--r2", type=Path, required=True, help="Reverse paired-end FASTQ")
+    source = inputs.add_mutually_exclusive_group(required=True)
     source.add_argument("-g", "--genomes", type=Path, help="Directory of chromosome-level haplotype FASTAs")
     source.add_argument("--gfa", type=Path, help="Existing whole-genome GFA or GFA.gz; skip PGGB")
-    p.add_argument("--reference-prefix", help="Exact prefix of GFA reference paths, e.g. 'Ref#1#'; default: chromosome names alone")
-    p.add_argument("-t", "--threads", type=positive, help="CPUs per graph/index and sample task (default: 16, capped locally)")
-    p.add_argument("-at", "--sample-threads", "--array-threads", dest="array_threads", type=positive,
-                   help="Optional CPU override for sample tasks (default: -t)")
-    p.add_argument("-o", "--output", type=Path, required=True)
-    p.add_argument("-ref", "--reference", type=Path, required=True,
-                   help="Reference FASTA matching the graph paths; used as the VCF/consensus backbone")
-    p.add_argument("--prepare-parallel", type=positive, default=8, help="Concurrent source FASTA preparation tasks")
-    p.add_argument("--prepare-mem", help="Memory per FASTA preparation task (default 16G)")
-    p.add_argument("--array-batch-size", type=positive, default=1000,
-                   help="Maximum tasks per SLURM array submission; larger panels are split into dependent batches")
-    p.add_argument("--validate-genomes", action="store_true",
-                   help="Scan every source FASTA for chromosome header compatibility before submission (slow on large panels)")
-    p.add_argument("--graph-parallel", type=positive, default=1, help="Concurrent chromosome PGGB tasks")
-    p.add_argument("--executor", choices=("auto", "local", "slurm"), default="auto",
-                   help="auto: use current SLURM allocation if present, otherwise submit to SLURM if available, otherwise local")
-    p.add_argument("--local-cpus", type=positive, help="CPU budget for local execution; cannot exceed available CPUs")
-    p.add_argument("--local-memory", help="Optional local total memory budget for scheduling (e.g. 128G; not an OS memory limit)")
-    p.add_argument("--partition", help="SLURM partition for submitted jobs")
-    p.add_argument("--account", help="SLURM account")
-    p.add_argument("--qos", help="SLURM quality of service")
-    p.add_argument("--constraint", help="SLURM node feature constraint")
-    p.add_argument("--reservation", help="SLURM reservation")
-    p.add_argument("--mail-user", help="SLURM notification email")
-    p.add_argument("--mail-type", help="SLURM notification events (e.g. FAIL)")
-    p.add_argument("--mem", help="Default memory per job/task (e.g. 128G)")
-    p.add_argument("--time", help="Default SLURM walltime per job (e.g. 24:00:00)")
-    for stage in ("graph", "index", "align", "call", "phase", "consensus"):
-        p.add_argument(f"--{stage}-mem", help=f"Memory per {stage} task; overrides --mem")
-    p.add_argument("--graph-time", help="SLURM walltime for prepare/graph/index (default 48:00:00)")
-    p.add_argument("--sample-time", help="SLURM walltime for align/call/phase/consensus (default 72:00:00)")
-    for option in ("mem", "time", "partition", "account", "qos"):
-        p.add_argument(f"--stage-{option}", action="append", default=[], metavar="STAGE=VALUE",
-                       help=f"Override {option} for a named stage; repeat as needed")
-    p.add_argument("--slurm-option", action="append", default=[], metavar="OPTION",
-                   help="Additional allowed sbatch option, e.g. --slurm-option=--exclusive or --slurm-option=--licenses=foo:1")
-    p.add_argument("--dry-run", action="store_true", help="Validate input layout and reference headers; print plan without writing or submitting")
-    # Same scientific defaults as the original graph workflow.
-    p.add_argument("--segment-length", type=positive, default=20000)
-    p.add_argument("--mapping-identity", type=float, default=90)
-    p.add_argument("--poa-preset", choices=("asm5", "asm10", "asm15", "asm20"), default="asm20")
-    p.add_argument("--min-match", type=positive, default=47, help="PGGB -k (minimum exact match length)")
-    p.add_argument("--poa-length", default="10000,15000")
-    p.add_argument("--poa-padding", type=float, default=0.03)
-    p.add_argument("--min-aln-identity", type=float, default=0.90)
-    p.add_argument("--min-mapq", type=int, default=20)
-    p.add_argument("--min-qual", type=float, default=20)
-    p.add_argument("--min-gq", type=int, default=20)
-    p.add_argument("--min-depth", type=int, default=5)
+    inputs.add_argument("-ref", "--reference", type=Path, required=True,
+                        help="Reference FASTA matching the graph paths")
+    inputs.add_argument("-o", "--output", type=Path, required=True, help="Sample-specific output directory")
+    p.add_argument("-t", "--threads", type=positive, default=min(16, available_cpus()),
+                   help="CPUs for multithreaded tools")
+    build = p.add_argument_group("PGGB graph construction (only with --genomes)")
+    build.add_argument("--segment-length", type=positive, default=20000, help="PGGB segment length in bp")
+    build.add_argument("--mapping-identity", type=float, default=90, help="PGGB mapping identity in percent")
+    build.add_argument("--poa-preset", choices=("asm5", "asm10", "asm15", "asm20"), default="asm20",
+                       help="PGGB partial-order alignment preset")
+    build.add_argument("--min-match", type=positive, default=47, help="PGGB minimum exact match length")
+    build.add_argument("--poa-length", default="10000,15000", help="PGGB POA block lengths")
+    build.add_argument("--poa-padding", type=float, default=0.03, help="PGGB POA padding fraction")
+    filtering = p.add_argument_group("Read alignment and variant filtering")
+    filtering.add_argument("--min-aln-identity", type=float, default=0.90,
+                           help="Minimum normalized substitution-based alignment score (0 to 1)")
+    filtering.add_argument("--min-mapq", type=int, default=20, help="Minimum mapping quality")
+    filtering.add_argument("--min-qual", type=float, default=20, help="Minimum variant QUAL")
+    filtering.add_argument("--min-gq", type=int, default=20, help="Minimum genotype quality")
+    filtering.add_argument("--min-depth", type=int, default=5, help="Minimum genotype read depth")
     return p
 
 
 def configuration(args):
-    require(args.mode == "graph", "VCF mode is reserved for a future release; use -m graph")
     require(0 < args.mapping_identity <= 100 and 0 < args.min_aln_identity <= 1,
             "Mapping identity must be in (0,100]; alignment identity in (0,1]")
     require(0 <= args.poa_padding <= 1 and re.fullmatch(r"[1-9]\d*(,[1-9]\d*)*", args.poa_length),
@@ -213,24 +175,20 @@ def configuration(args):
     require(all(x >= 0 for x in (args.min_mapq, args.min_qual, args.min_gq, args.min_depth)),
             "Filtering thresholds cannot be negative")
     out = args.output.expanduser().resolve()
-    samples = [paired_sample(args.sample, args.r1, args.r2)]
+    sample = paired_sample(args.sample, args.r1, args.r2)
     gfa = None
-    prefix = args.reference_prefix or ""
-    require(not any(c.isspace() for c in prefix), "GFA reference prefix cannot contain whitespace")
     if args.gfa is not None:
-        require(not args.validate_genomes, "--validate-genomes requires --genomes")
         gfa = fingerprint(args.gfa.expanduser())
         require(re.search(r"\.gfa(?:\.gz)?$", gfa["path"], re.I), "--gfa must be a GFA or GFA.gz file")
         reference = fingerprint(args.reference.expanduser())
         require(FASTA.search(reference["path"]), "Reference must be a FASTA (.fa/.fasta/.fna, optionally .gz)")
         genomes, ref, chromosomes = [{**reference, "id": "G0001"}], 0, headers(reference["path"])
     else:
-        require(args.reference_prefix is None, "--reference-prefix requires --gfa")
         g = args.genomes.expanduser().resolve(strict=True)
         require(g.is_dir(), "-g must be a directory")
         require(not out.is_relative_to(g), "Output must be outside the genome directory")
-        genomes, ref, chromosomes = discover_genomes(g, args.reference, args.validate_genomes)
-    input_files = [Path(s[m]["path"]) for s in samples for m in ("r1", "r2")]
+        genomes, ref, chromosomes = discover_genomes(g, args.reference)
+    input_files = [Path(sample[m]["path"]) for m in ("r1", "r2")]
     input_files.extend(Path(rec["path"]) for rec in genomes)
     if gfa:
         input_files.append(Path(gfa["path"]))
@@ -239,224 +197,28 @@ def configuration(args):
     options = {k: getattr(args, k) for k in ("segment_length", "mapping_identity", "poa_preset",
         "min_match", "poa_length", "poa_padding", "min_aln_identity", "min_mapq",
         "min_qual", "min_gq", "min_depth")}
-    return {"version": VERSION, "code_sha256": sha(__file__), "mode": "graph",
+    return {"version": VERSION, "code_sha256": sha(__file__),
             "output": str(out), "genomes": genomes, "reference_index": ref,
-            "chromosomes": chromosomes, "samples": samples, "gfa": gfa,
-            "reference_prefix": prefix, "options": options}
-
-
-def stage_overrides(items):
-    result = {}
-    for item in items:
-        stage, sep, value = item.partition("=")
-        require(sep and stage in STAGES and value.strip(),
-                f"Expected STAGE=VALUE (stages: {', '.join(STAGES)}): {item}")
-        require(stage not in result, f"Duplicate override for {stage}: {item}")
-        result[stage] = value
-    return result
-
-
-def memory_bytes(value):
-    # SLURM memory units are powers of 1024; bare values are MiB.
-    match = re.fullmatch(r"([1-9][0-9]*)([KMGT]?)", value, re.I)
-    require(match, f"Invalid memory value: {value}; use positive MiB or K/M/G/T (e.g. 128G)")
-    n, suffix = match.groups()
-    return int(n) * 1024 ** {"K": 1, "M": 2, "G": 3, "T": 4, "": 2}[suffix.upper()]
-
-
-def jobs(args, cfg):
-    memory = stage_overrides(args.stage_mem)
-    duration = stage_overrides(args.stage_time)
-    defaults = {"prepare": "16G", "graph": "200G", "index": "256G", "align": "300G",
-                "call": "128G", "phase": "128G", "consensus": "16G", "finish": "2G"}
-    result = []
-    for stage, count, parallel, cpus, array in [
-        ("prepare", len(cfg["genomes"]), args.prepare_parallel, 1, not cfg["gfa"]),
-        ("graph", len(cfg["chromosomes"]), args.graph_parallel, args.threads, True),
-        ("index", 1, 1, args.threads, False),
-        ("align", 1, 1, args.array_threads, False),
-        ("call", 1, 1, args.array_threads, False),
-        ("phase", 1, 1, args.array_threads, False),
-        ("consensus", 1, 1, args.array_threads, False),
-        ("finish", 1, 1, 1, False),
-    ]:
-        if stage == "graph" and cfg["gfa"]:
-            continue
-        mem = memory.get(stage) or getattr(args, f"{stage}_mem", None) or args.mem or defaults[stage]
-        memory_bytes(mem)
-        if stage in ("prepare", "graph", "index"):
-            wall = args.graph_time or args.time or "48:00:00"
-        elif stage == "finish":
-            wall = args.time or "01:00:00"
-        else:
-            wall = args.sample_time or args.time or "72:00:00"
-        wall = duration.get(stage, wall)
-        require(re.fullmatch(r"(?:\d+(?:-\d+(?::\d{1,2}){0,2}|(?::\d{1,2}){0,2})|UNLIMITED|INFINITE)", wall, re.I),
-                f"Invalid SLURM walltime for {stage}: {wall}")
-        result.append((stage, count, parallel, cpus, mem, wall, array))
-    return result
-
-
-SLURM_KEYS = ("partition", "account", "qos", "constraint", "reservation", "mail_user", "mail_type")
-# Deliberately exclude options that override PACHA's dependency, array, CPU,
-# memory, log, working directory, environment, or command ownership.
-EXTRA_SLURM_OPTIONS = {
-    "--exclusive", "--licenses", "--nice", "--tmp", "--comment",
-    "--nodelist", "--exclude", "--prefer", "--wckey", "--gres", "--begin",
-}
-
-
-def extra_slurm_options(args):
-    for opt in args.slurm_option:
-        key, sep, val = opt.partition("=")
-        require(key in EXTRA_SLURM_OPTIONS and (key == "--exclusive" or (sep and val)),
-                f"Unsupported --slurm-option: {opt}; use named resource flags or an allocation")
-    return args.slurm_option
+            "chromosomes": chromosomes, "sample": sample, "gfa": gfa,
+            "options": options}
 
 
 def available_cpus():
     try:
-        count = len(os.sched_getaffinity(0))
+        return max(1, len(os.sched_getaffinity(0)))
     except AttributeError:
-        count = os.cpu_count() or 1
-    if os.environ.get("SLURM_JOB_ID"):
-        # Only the current task/node is used, not other nodes of an allocation.
-        # If cpus-per-task is absent, assume the conservative SLURM default of 1.
-        count = min(count, int(os.environ.get("SLURM_CPUS_PER_TASK", "1")))
-    return max(1, count)
+        return os.cpu_count() or 1
 
 
-def configure_execution(args):
-    in_allocation = bool(os.environ.get("SLURM_JOB_ID"))
-    executor = args.executor
-    if executor == "auto":
-        if in_allocation:
-            executor = "local"
-        elif shutil.which("sbatch"):
-            executor = "slurm"
-        else:
-            executor = "local"
-    if executor == "local":
-        if in_allocation:
-            require(int(os.environ.get("SLURM_NTASKS", "1")) == 1 and
-                    int(os.environ.get("SLURM_JOB_NUM_NODES", "1")) == 1,
-                    "Local execution inside SLURM requires one node and one task")
-        require(not any(getattr(args, k) for k in SLURM_KEYS) and
-                not any((args.time, args.graph_time, args.sample_time, args.stage_time,
-                         args.stage_partition, args.stage_account, args.stage_qos, args.slurm_option)),
-                "SLURM submission flags require --executor slurm. In an allocation, set them in #SBATCH directives.")
-        available = available_cpus()
-        budget = args.local_cpus or available
-        require(budget <= available, f"--local-cpus {budget} exceeds available CPUs ({available})")
-        args.threads = args.threads or min(16, budget)
-        args.array_threads = args.array_threads or args.threads
-        require(max(args.threads, args.array_threads) <= budget,
-                f"-t and -at must not exceed the local CPU budget ({budget}); reduce threads or request a larger allocation")
-        if args.local_memory:
-            memory_bytes(args.local_memory)
-        return executor, budget
-    require(not args.local_cpus and not args.local_memory,
-            "--local-cpus and --local-memory require --executor local (or auto resolving to local)")
-    args.threads = args.threads or 16
-    args.array_threads = args.array_threads or args.threads
-    for key in ("partition", "account", "qos"):
-        stage_overrides(getattr(args, "stage_" + key))
-    extra_slurm_options(args)
-    return executor, None
-
-
-def local_concurrency(args, job, budget):
-    stage, count, parallel, cpus, mem, _, _ = job
-    require(cpus <= budget, f"{stage}: requires {cpus} CPUs but only {budget} available")
-    allowed = min(count, parallel, budget // cpus)
-    if args.local_memory:
-        memory = memory_bytes(args.local_memory)
-        per_task = memory_bytes(mem)
-        require(per_task <= memory, f"{stage}: memory estimate {mem} exceeds --local-memory {args.local_memory}; adjust estimates or budget")
-        allowed = min(allowed, memory // per_task)
-    return allowed
-
-
-def job_prefix(cfg):
-    return "pacha-" + hashlib.sha256(cfg["output"].encode()).hexdigest()[:12] + "-"
-
-
-def submit_command(args, cfg, job, worker, manifest, parent=None, offset=0):
-    stage, count, parallel, cpus, mem, duration, array = job
-    prefix = job_prefix(cfg)
-    log = Path(cfg["output"]) / "logs" / (stage + ("-%A_%a" if array else "-%j") + ".log")
-    cmd = ["sbatch", "--parsable", "--job-name=" + prefix + stage, "--nodes=1", "--ntasks=1",
-           f"--cpus-per-task={cpus}", "--mem=" + mem, "--time=" + duration,
-           "--output=" + str(log), "--error=" + str(log), "--export=ALL",
-           "--chdir=" + cfg["output"]]
-    for key in SLURM_KEYS:
-        value = getattr(args, key)
-        if key in ("partition", "account", "qos"):
-            value = stage_overrides(getattr(args, "stage_" + key)).get(stage, value)
-        if value:
-            cmd.append(f"--{key.replace('_', '-')}={value}")
-    cmd.extend(extra_slurm_options(args))
-    if array:
-        cmd.append(f"--array=0-{count-1}%{min(count, parallel)}")
-    if parent:
-        cmd += ["--dependency=afterok:" + parent, "--kill-on-invalid-dep=yes"]
-    cmd += ["--wrap", shlex.join([sys.executable, str(worker), "_worker", str(manifest), stage, str(cpus), str(offset)])]
-    return cmd
-
-
-def job_batches(args, cfg):
-    """Split arrays into local indices plus a global offset, preserving barriers."""
-    for job in jobs(args, cfg):
-        stage, count, parallel, cpus, mem, duration, array = job
-        limit = args.array_batch_size if array else count
-        for offset in range(0, count, limit):
-            yield (stage, min(limit, count-offset), parallel, cpus, mem, duration, array), offset
-
-
-def active_jobs(cfg):
-    # Match stable run-specific job names, not just journal IDs. This also
-    # catches a launcher interrupted immediately after a successful sbatch.
-    names = subprocess.check_output(["squeue", "-h", "-u", str(os.getuid()), "-o", "%j"], text=True)
-    return [n for n in names.splitlines() if n.strip().startswith(job_prefix(cfg))]
-
-
-def print_plan(args, cfg, executor, budget):
-    print(f"PACHA {VERSION} | {cfg['samples'][0]['name']} | {len(cfg['chromosomes'])} chromosomes")
-    if cfg["gfa"]:
-        print("Graph:", cfg["gfa"]["path"], "| reference-only preparation; skip PGGB and ODGI merge")
-        print("GFA reference path prefix:", repr(cfg["reference_prefix"]))
-    else:
-        print(f"Build graph from {len(cfg['genomes'])} haplotype FASTAs")
-    print("Reference:", cfg["genomes"][cfg["reference_index"]]["path"])
-    print("Output:", cfg["output"])
-    print(f"CPUs per sample task: {args.array_threads}")
-    if executor == "local":
-        print(f"Execution: local on one node | CPU budget: {budget}" +
-              (" (existing SLURM allocation)" if os.environ.get("SLURM_JOB_ID") else ""))
-        print("No child sbatch jobs or SLURM arrays will be submitted.")
-        print("Memory:", f"admission budget {args.local_memory} (estimates, not hard limits)" if args.local_memory
-              else "no memory admission budget; choose safe concurrency and sufficient physical RAM")
-    else:
-        print("Execution: submit dependent SLURM jobs (returns after submission)")
-        print("Only source FASTA and chromosome graph stages may use arrays.")
-        if os.environ.get("SLURM_JOB_ID"):
-            print("Explicit SLURM submission from an allocation: child jobs have independent resources.")
-    for job in jobs(args, cfg):
-        stage, n, simultaneous, cpus, mem, duration, array = job
-        if executor == "local":
-            effective = local_concurrency(args, job, budget)
-            print(f"  {stage:12s} tasks={n:<5d} concurrent={effective:<4d} CPUs/task={cpus:<4d} memory estimate={mem}")
-        else:
-            batches = (n + args.array_batch_size - 1) // args.array_batch_size if array else 1
-            effective = min(n, simultaneous, args.array_batch_size) if array else 1
-            partition = stage_overrides(args.stage_partition).get(stage, args.partition)
-            print(f"  {stage:12s} tasks={n:<5d} concurrent={effective:<4d} batches={batches:<4d} CPUs/task={cpus:<4d} memory={mem} time={duration}" +
-                  (f" partition={partition}" if partition else ""))
-    print(f"Expected final FASTAs: {2 * len(cfg['samples'])} (hap1 + hap2 per individual)")
-    if cfg["gfa"]:
-        print("Reference graph paths and their sequences will be checked during indexing.")
-    elif not args.validate_genomes:
-        print("Source FASTA chromosome validation will run during parallel preparation.")
+def tasks(cfg):
+    """Run one stage at a time; use all requested threads in each tool."""
+    for index in range(len(cfg["genomes"])):
+        yield "prepare", index
+    if not cfg["gfa"]:
+        for index in range(len(cfg["chromosomes"])):
+            yield "graph", index
+    for stage in STAGES[2:]:
+        yield stage, 0
 
 
 def stage_dir(cfg, stage, index=0):
@@ -470,7 +232,7 @@ def stage_dir(cfg, stage, index=0):
     if stage == "finish":
         return root / "results"
     return root / {"align": "03_alignment", "call": "04_variants", "phase": "05_phasing",
-                   "consensus": "06_consensus"}[stage] / cfg["samples"][index]["name"]
+                   "consensus": "06_consensus"}[stage] / cfg["sample"]["name"]
 
 
 def receipt_ok(directory):
@@ -650,96 +412,165 @@ def built_reference_gfa(cfg, work, threads):
 
 
 EXTERNAL_REF_PREFIX = "PACHA_REF#1#"
+CANDIDATE_PREFIX = "PACHA_CANDIDATE#1#"
 
 
-def external_reference_gfa(cfg, destination, lengths):
-    """Copy the GFA and add canonical reference aliases for deconstruction.
-
-    Select exactly one full-length P path or W walk per reference contig.
-    Keep all original paths/walks; never modify the supplied graph.
-    """
-    record = cfg["gfa"]
-    check_fingerprint(record)
-    wanted = {cfg["reference_prefix"] + c: c for c in cfg["chromosomes"]}
-    found = {}
-    with open_text(record["path"]) as inp, open(destination, "w") as out:
-        for line in inp:
-            out.write(line if line.endswith("\n") else line + "\n")
-            if not line.startswith(("P\t", "W\t")):
-                continue
-            fields = line.rstrip("\r\n").split("\t")
-            if fields[0] == "P":
-                require(len(fields) >= 4, "Malformed GFA P record")
-                name = fields[1]
-            else:
-                require(len(fields) >= 7, "Malformed GFA W record")
-                name = "#".join(fields[1:4])
-            require(not name.startswith(EXTERNAL_REF_PREFIX),
-                    f"GFA path uses reserved PACHA reference prefix: {name}")
-            if name not in wanted:
-                continue
-            chromosome = wanted[name]
-            require(chromosome not in found, f"Duplicate or fragmented reference path: {name}")
-            if fields[0] == "P":
-                segments, overlaps = fields[2:4]
-                require(segments != "*" and (overlaps == "*" or
-                        all(x == "0M" for x in overlaps.split(","))),
-                        f"Reference path must contain sequence and zero overlaps: {name}")
-            else:
-                require(fields[4] in ("0", "*") and fields[5] in ("*", str(lengths[chromosome])),
-                        f"Reference W walk is not full-length: {name}")
-                require(re.fullmatch(r"(?:[<>][^<>\s]+)+", fields[6]), f"Invalid W walk: {name}")
-                segments = ",".join(node + ("+" if orient == ">" else "-")
-                                    for orient, node in re.findall(r"([<>])([^<>\s]+)", fields[6]))
-                overlaps = "*"
-            alias = EXTERNAL_REF_PREFIX + chromosome
-            out.write(f"P\t{alias}\t{segments}\t{overlaps}\n")
-            found[chromosome] = name
-        require(set(found) == set(cfg["chromosomes"]),
-                f"Missing GFA reference paths: {sorted(set(wanted)-set(found.values()))}; check --reference-prefix")
-    check_fingerprint(record)
-
-
-def fasta_digests(path):
-    """Stream sequence digests by FASTA identifier, independent of wrapping."""
+def sequence_digests(stream):
+    """Hash FASTA sequences without loading them into memory."""
     result = {}
     digest = None
-    with open_text(path) as stream:
-        for line in stream:
-            if line.startswith(">"):
-                if digest is not None:
-                    result[name] = digest.hexdigest()
-                names = line[1:].split()
-                require(names and names[0] not in result, f"Invalid or duplicate FASTA header: {line.strip()}")
-                name = names[0]
-                digest = hashlib.sha256()
-            elif line.strip():
-                require(digest is not None, f"Sequence before FASTA header: {path}")
-                digest.update("".join(line.split()).upper().encode())
-        if digest is not None:
-            result[name] = digest.hexdigest()
+    for line in stream:
+        if line.startswith(">"):
+            if digest is not None:
+                result[name] = digest.hexdigest()
+            names = line[1:].split()
+            require(names and names[0] not in result, f"Invalid or duplicate FASTA header: {line.strip()}")
+            name = names[0]
+            digest = hashlib.sha256()
+        elif line.strip():
+            require(digest is not None, "Sequence before FASTA header")
+            digest.update("".join(line.split()).upper().encode())
+    if digest is not None:
+        result[name] = digest.hexdigest()
     return result
 
 
-def verify_external_reference(cfg, work, reference):
-    extracted = work / "graph_reference.fa"
-    run(["vg", "paths", "-x", work / "reference.gfa", "-F", "-Q", EXTERNAL_REF_PREFIX],
-        stdout=extracted)
-    expected = {EXTERNAL_REF_PREFIX + name: digest for name, digest in fasta_digests(reference).items()}
-    observed = fasta_digests(extracted)
-    require(observed == expected,
-            "GFA reference path sequences do not match --reference FASTA (names, orientation or bases differ)")
-    extracted.unlink()
+def fasta_digests(path):
+    with open_text(path) as stream:
+        return sequence_digests(stream)
+
+
+def graph_path_digests(graph):
+    cmd = ["vg", "paths", "-x", str(graph), "-F", "-Q", CANDIDATE_PREFIX]
+    print("+", shlex.join(cmd), flush=True)
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            result = sequence_digests(proc.stdout)
+            require(proc.wait() == 0, "VG failed to extract candidate reference paths")
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+            raise
+    return result
+
+
+def path_candidate(fields, lengths):
+    """Find full-length reference candidates by exact or PanSN chromosome names."""
+    if fields[0] == "P":
+        require(len(fields) >= 4, "Malformed GFA P record")
+        name = fields[1]
+    else:
+        require(len(fields) >= 7, "Malformed GFA W record")
+        name = "#".join(fields[1:4])
+    require(not name.startswith((EXTERNAL_REF_PREFIX, CANDIDATE_PREFIX)),
+            f"GFA uses a reserved PACHA path prefix: {name}")
+    if name in lengths:
+        prefix, chromosome = "", name
+    else:
+        parts = name.split("#")
+        if len(parts) != 3 or not parts[0] or not parts[1].isdigit() or parts[2] not in lengths:
+            return None
+        prefix, chromosome = "#".join(parts[:2]) + "#", parts[2]
+    if fields[0] == "P":
+        segments, overlaps = fields[2:4]
+        valid = segments != "*" and (overlaps == "*" or all(x == "0M" for x in overlaps.split(",")))
+    else:
+        valid = (fields[4] in ("0", "*") and fields[5] in ("*", str(lengths[chromosome]))
+                 and re.fullmatch(r"(?:[<>][^<>\s]+)+", fields[6]))
+        segments = ",".join(node + ("+" if orient == ">" else "-")
+                            for orient, node in re.findall(r"([<>])([^<>\s]+)", fields[6])) if valid else ""
+        overlaps = "*"
+    return prefix, chromosome, name, segments, overlaps, valid
+
+
+def external_reference_gfa(cfg, destination, reference):
+    """Select a whole reference haplotype by chromosome names and exact sequences.
+
+    Prefer matching plain chromosome names. Otherwise test complete PanSN
+    groups, never mixing chromosomes across groups. Temporary candidate paths
+    are stored on disk and only the selected aliases are retained.
+    """
+    record = cfg["gfa"]
+    check_fingerprint(record)
+    lengths = check_fai(reference, cfg["chromosomes"])
+    expected = fasta_digests(reference)
+    groups = {}
+    with tempfile.TemporaryFile(dir=destination.parent) as spool:
+        with open_text(record["path"]) as inp, open(destination, "wb") as out:
+            for line in inp:
+                out.write((line if line.endswith("\n") else line + "\n").encode())
+                if not line.startswith(("P\t", "W\t")):
+                    continue
+                candidate = path_candidate(line.rstrip("\r\n").split("\t"), lengths)
+                if candidate is None:
+                    continue
+                prefix, chromosome, name, segments, overlaps, valid = candidate
+                group = groups.setdefault(prefix, {})
+                if chromosome in group or not valid:
+                    # A duplicate or fragmented path cannot define a unique full chromosome.
+                    group[chromosome] = None
+                    continue
+                alias = f"{CANDIDATE_PREFIX}{spool.tell()}"
+                data = f"P\t{alias}\t{segments}\t{overlaps}\n".encode()
+                group[chromosome] = (name, alias, spool.tell(), len(data))
+                spool.write(data)
+        check_fingerprint(record)
+        eligible = {prefix: group for prefix, group in groups.items()
+                    if set(group) == set(lengths) and all(group.values())}
+        require(eligible, "No complete, nonfragmented, zero-overlap GFA reference path group matches FASTA chromosome names")
+        original_size = destination.stat().st_size
+
+        def alias_line(entry):
+            spool.seek(entry[2])
+            return spool.read(entry[3])
+
+        def matching(prefixes):
+            if not prefixes:
+                return []
+            try:
+                with open(destination, "ab") as out:
+                    for prefix in prefixes:
+                        for entry in eligible[prefix].values():
+                            out.write(alias_line(entry))
+                observed = graph_path_digests(destination)
+                return [prefix for prefix in prefixes if all(
+                    observed.get(entry[1]) == expected[chromosome]
+                    for chromosome, entry in eligible[prefix].items())]
+            finally:
+                with open(destination, "r+b") as out:
+                    out.truncate(original_size)
+
+        matches = matching([""] if "" in eligible else [])
+        if not matches:
+            matches = matching(sorted(prefix for prefix in eligible if prefix))
+        require(matches, "GFA reference path sequences do not match --reference FASTA (names, orientation or bases differ)")
+        selected = matches[0]
+        if len(matches) > 1:
+            # Equal base sequences may be spelled by different graph walks.
+            # Never silently choose a different topology as the reference.
+            for other in matches[1:]:
+                for chromosome in lengths:
+                    first = alias_line(eligible[selected][chromosome]).split(b"\t", 3)[2]
+                    second = alias_line(eligible[other][chromosome]).split(b"\t", 3)[2]
+                    require(first == second, "Ambiguous GFA reference: multiple haplotypes match the FASTA but follow different graph walks; give the intended reference paths exact FASTA chromosome names")
+        chosen = eligible[selected]
+        with open(destination, "ab") as out:
+            for chromosome in cfg["chromosomes"]:
+                entry = chosen[chromosome]
+                remainder = alias_line(entry).split(b"\t", 2)[2]
+                out.write(f"P\t{EXTERNAL_REF_PREFIX}{chromosome}\t".encode() + remainder)
+        mapping = {c: chosen[c][0] for c in cfg["chromosomes"]}
+        atomic_json(destination.parent / "reference_paths.json", mapping)
+        print("Selected GFA reference paths:", mapping, flush=True)
 
 
 def index_graph(cfg, work, index, threads):
     prep = reference_inputs(cfg)
     if cfg["gfa"]:
         reference = prep / "reference.fa"
-        external_reference_gfa(cfg, work / "reference.gfa", check_fai(reference, cfg["chromosomes"]))
-        verify_external_reference(cfg, work, reference)
+        external_reference_gfa(cfg, work / "reference.gfa", reference)
         prefix = EXTERNAL_REF_PREFIX
-        graph_files = ["reference.gfa"]
+        graph_files = ["reference.gfa", "reference_paths.json"]
     else:
         graph_files = built_reference_gfa(cfg, work, threads)
         prefix = "REF#1#"
@@ -766,7 +597,7 @@ def index_graph(cfg, work, index, threads):
 def align(cfg, work, index, threads):
     idx = completed(cfg, "index")
     gbz, dist, mini, zips = indexes(idx)
-    sample = cfg["samples"][index]
+    sample = cfg["sample"]
     for key in ("r1", "r2"):
         check_fingerprint(sample[key])
     run(["vg", "giraffe", "-t", threads, "-Z", gbz, "-d", dist, "-m", mini, "-z", zips,
@@ -786,7 +617,7 @@ def call(cfg, work, index, threads):
     prep = reference_inputs(cfg)
     gbz = indexes(completed(cfg, "index"))[0]
     aln = completed(cfg, "align", index)
-    sample = cfg["samples"][index]["name"]
+    sample = cfg["sample"]["name"]
     cmd = ["vg", "call", gbz, "-k", aln / "sample.pack", "-s", sample, "-a", "-d", "2", "-t", threads]
     for chr_name in cfg["chromosomes"]:
         cmd += ["-p", chr_name]
@@ -809,7 +640,7 @@ def phase(cfg, work, index, threads):
     gbz = indexes(completed(cfg, "index"))[0]
     aln = completed(cfg, "align", index)
     variants = completed(cfg, "call", index) / "filtered.vcf.gz"
-    sample = cfg["samples"][index]["name"]
+    sample = cfg["sample"]["name"]
     run(["vg", "surject", "-x", gbz, "-F", prep / "reference_paths.txt", "-b",
          "-N", sample, "-t", threads, aln / "filtered.gam"], stdout=work / "unsorted.bam")
     bam = work / "sorted.bam"
@@ -871,7 +702,7 @@ def select_consensus_variants(source, destination):
 def consensus(cfg, work, index, threads):
     prep = reference_inputs(cfg)
     ph = completed(cfg, "phase", index)
-    sample = cfg["samples"][index]["name"]
+    sample = cfg["sample"]["name"]
     counts = select_consensus_variants(ph / "phased.vcf.gz", work / "consensus.vcf")
     selected = counts["phased_heterozygous"] + counts["homozygous"]
     require(selected > 0, f"No confidently assignable genotypes for {sample}; refusing reference-only consensus")
@@ -903,47 +734,21 @@ def consensus(cfg, work, index, threads):
 def finish(cfg, work, index, threads):
     columns = ("sample", "records", "phased_heterozygous", "homozygous",
                "unphased_heterozygous", "missing_or_nondiploid", "selected_fraction")
-    with open(work / "summary.tsv", "w") as report:
-        report.write("\t".join(columns) + "\n")
-        for i, sample in enumerate(cfg["samples"]):
-            source = completed(cfg, "consensus", i)
-            summary = load(source / "summary.json")
-            report.write("\t".join(str(summary[col]) for col in columns) + "\n")
-            for hap in (1, 2):
-                name = f"{sample['name']}_hap{hap}.fa.gz"
-                for suffix in ("", ".fai", ".gzi"):
-                    os.link(source / (name + suffix), work / (name + suffix))
-    (work / "_SUCCESS").write_text("All sample consensus tasks completed. See summary.tsv and 05_phasing phase-block statistics.\n")
-    return ["summary.tsv", "_SUCCESS"] + [
-        f"{s['name']}_hap{h}.fa.gz{suffix}" for s in cfg["samples"] for h in (1, 2) for suffix in ("", ".fai", ".gzi")]
+    source = completed(cfg, "consensus")
+    summary = load(source / "summary.json")
+    (work / "summary.tsv").write_text("\t".join(columns) + "\n" +
+        "\t".join(str(summary[col]) for col in columns) + "\n")
+    files = ["summary.tsv", "_SUCCESS"]
+    for hap in (1, 2):
+        for suffix in ("", ".fai", ".gzi"):
+            name = f"{cfg['sample']['name']}_hap{hap}.fa.gz{suffix}"
+            os.link(source / name, work / name)
+            files.append(name)
+    (work / "_SUCCESS").write_text("Sample consensus completed. See summary.tsv and 05_phasing phase-block statistics.\n")
+    return files
 
 
 WORKERS = dict(zip(STAGES, (prepare, graph, index_graph, align, call, phase, consensus, finish)))
-
-
-def worker(manifest, stage, threads, offset=0, task_index=None):
-    cfg = load(manifest)
-    require(sha(__file__) == cfg["code_sha256"], "Worker snapshot differs from manifest")
-    array_stage = stage == "graph" or (stage == "prepare" and not cfg["gfa"])
-    index = task_index if task_index is not None else (offset + int(os.environ.get("SLURM_ARRAY_TASK_ID", "0")) if array_stage else 0)
-    if stage in ("prepare", "graph", "align", "call", "phase", "consensus"):
-        limit = len(cfg["genomes"] if stage == "prepare" else
-                    cfg["chromosomes"] if stage == "graph" else cfg["samples"])
-        require(0 <= index < limit, "Array index out of range")
-    else:
-        index = 0
-    if task_index is None:
-        require(threads <= int(os.environ.get("SLURM_CPUS_PER_TASK", str(threads))),
-                "Requested threads exceed SLURM allocation")
-    else:
-        require(threads <= available_cpus(), "Requested threads exceed local CPU availability")
-    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-        os.environ[key] = str(threads)
-    lock_dir = Path(cfg["output"]) / ".pacha" / "tasklocks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    with open(lock_dir / f"{stage}-{index}.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        execute_task(cfg, stage, index, threads)
 
 
 def execute_task(cfg, stage, index, threads):
@@ -970,170 +775,41 @@ def execute_task(cfg, stage, index, threads):
         raise
 
 
-def terminate_local(processes):
-    # Each worker owns a process group, including its external bioinformatics
-    # children. Stop the group rather than just the Python wrapper.
-    for process in processes:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and any(p.poll() is None for p in processes):
-        time.sleep(0.1)
-    for process in processes:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+def launch(args):
+    cfg = configuration(args)
+    require(args.threads <= available_cpus(), "Requested threads exceed available CPUs")
+    needed = [t for t in TOOLS if not cfg["gfa"] or t not in ("pggb", "odgi")]
+    missing = [t for t in needed if shutil.which(t) is None]
+    require(not missing, "Missing tools (activate the PACHA environment): " + ", ".join(missing))
+    out = Path(cfg["output"])
+    out.mkdir(parents=True, exist_ok=True)
+    state = out / ".pacha"
+    state.mkdir(exist_ok=True)
+    with open(state / "launch.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        manifest = state / "manifest.json"
+        if manifest.exists():
+            require(load(manifest) == cfg, "Inputs, scientific settings, or PACHA version changed; use a new output directory")
+        else:
+            require(all(p == state for p in out.iterdir()) and
+                    all(p.name == "launch.lock" for p in state.iterdir()),
+                    "Output is nonempty and does not contain a PACHA manifest")
+            atomic_json(manifest, cfg)
+        print(f"PACHA {VERSION} | {cfg['sample']['name']} | {args.threads} threads", flush=True)
+        print("Graph:", cfg["gfa"]["path"] if cfg["gfa"] else f"build from {len(cfg['genomes'])} haplotype FASTAs", flush=True)
+        for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            os.environ[key] = str(args.threads)
+        for stage, index in tasks(cfg):
+            execute_task(cfg, stage, index, args.threads)
+        print("PACHA complete:", out / "results", flush=True)
 
 
-def local_stage(cfg, job, concurrency, snapshot, manifest):
-    stage, count, _, cpus, _, _, _ = job
-    require(concurrency >= 1, "Local task concurrency must be at least one")
-    running = {}
-    next_index = 0
-    failures = []
-    try:
-        while next_index < count or running:
-            while not failures and next_index < count and len(running) < concurrency:
-                i = next_index
-                next_index += 1
-                if receipt_ok(stage_dir(cfg, stage, i)):
-                    continue
-                log = Path(cfg["output"]) / "logs" / f"{stage}-{i}.local.log"
-                cmd = [sys.executable, str(snapshot), "_local_worker", str(manifest), stage, str(cpus), str(i)]
-                with open(log, "ab") as handle:
-                    handle.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} | {shlex.join(cmd)} ---\n".encode())
-                    handle.flush()
-                    process = subprocess.Popen(cmd, stdout=handle, stderr=subprocess.STDOUT,
-                                               cwd=cfg["output"], start_new_session=True)
-                running[i] = process
-                print(f"Started {stage}[{i}] (PID {process.pid}); log: {log}", flush=True)
-            for i, process in list(running.items()):
-                rc = process.poll()
-                if rc is None:
-                    continue
-                del running[i]
-                if rc != 0 or not receipt_ok(stage_dir(cfg, stage, i)):
-                    failures.append((i, rc))
-                    print(f"FAILED {stage}[{i}] (exit {rc}); inspect logs", file=sys.stderr, flush=True)
-                else:
-                    print(f"Completed {stage}[{i}]", flush=True)
-            if failures and not running:
-                break
-            if running:
-                time.sleep(0.2)
-        require(not failures, f"{stage} failed for tasks {failures}; downstream stages not started")
-        for i in range(count):
-            completed(cfg, stage, i)
-    finally:
-        if running:
-            terminate_local(list(running.values()))
-
-
-def run_local(args, cfg, budget, snapshot, manifest):
+def main(argv=None):
     def interrupted(signum, frame):
         raise KeyboardInterrupt
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
-        for job in jobs(args, cfg):
-            print(f"Running stage {job[0]} locally", flush=True)
-            local_stage(cfg, job, local_concurrency(args, job, budget), snapshot, manifest)
-        completed(cfg, "finish")
-        print("PACHA complete:", Path(cfg["output"]) / "results", flush=True)
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
-def run_slurm(args, cfg, snapshot, manifest, journal):
-    submitted = []
-    parent = None
-    # Record submission intent before the first sbatch; important for safe
-    # cross-executor restarts even if the launcher dies before recording an ID.
-    atomic_json(journal, submitted)
-    for job, offset in job_batches(args, cfg):
-        cmd = submit_command(args, cfg, job, snapshot, manifest, parent, offset)
-        # Do not accidentally inherit SBATCH_ARRAY_INX, SBATCH_WAIT,
-        # SBATCH_DEPENDENCY, etc. from a user's wrapper or shell.
-        env = {k: v for k, v in os.environ.items() if not k.startswith("SBATCH_")}
-        reply = subprocess.check_output(cmd, text=True, env=env).strip()
-        ident = reply.split(";", 1)[0]
-        require(re.fullmatch(r"\d+", ident), f"Unexpected sbatch reply: {reply}")
-        parent = ident
-        submitted.append({"stage": job[0], "job_id": ident, "offset": offset, "task_count": job[1], "command": cmd})
-        atomic_json(journal, submitted)
-        print(f"Submitted {job[0]} (tasks {offset}..{offset + job[1] - 1}): {ident}", flush=True)
-    print("All jobs submitted. Monitor with squeue; logs:", Path(cfg["output"]) / "logs")
-    print("Final completion marker:", Path(cfg["output"]) / "results" / "_SUCCESS")
-
-
-def ensure_no_active_task_locks(state):
-    directory = state / "tasklocks"
-    if not directory.is_dir():
-        return
-    for path in directory.glob("*.lock"):
-        with open(path, "a") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError(f"A previous PACHA task is still running: {path.name}; wait or stop it before restarting")
-
-
-def launch(args):
-    executor, budget = configure_execution(args)
-    cfg = configuration(args)
-    print_plan(args, cfg, executor, budget)
-    if args.dry_run:
-        return
-    scientific_tools = tuple(t for t in TOOLS if not cfg["gfa"] or t not in ("pggb", "odgi"))
-    needed = (*scientific_tools, "sbatch", "squeue") if executor == "slurm" else scientific_tools
-    missing = [t for t in needed if shutil.which(t) is None]
-    require(not missing, "Missing tools (activate the PACHA environment; SLURM commands needed only for --executor slurm): " + ", ".join(missing))
-    out = Path(cfg["output"])
-    if out.exists():
-        require(out.is_dir(), "Output is not a directory")
-        require(not any(out.iterdir()) or (out / ".pacha" / "manifest.json").is_file() or
-                {p.name for p in out.iterdir()}.issubset({".pacha", "logs"}),
-                "Output is nonempty and does not contain a PACHA manifest")
-    out.mkdir(parents=True, exist_ok=True)
-    state = out / ".pacha"
-    state.mkdir(exist_ok=True)
-    (out / "logs").mkdir(exist_ok=True)
-    with open(state / "launch.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        manifest, snapshot = state / "manifest.json", state / "worker.py"
-        journal = state / "jobs.json"
-        if manifest.exists():
-            require(load(manifest) == cfg, "Inputs, scientific settings, or PACHA version changed; use a new output directory")
-            require(snapshot.is_file() and sha(snapshot) == cfg["code_sha256"], "Missing or changed worker snapshot")
-        else:
-            shutil.copyfile(__file__, snapshot)
-            atomic_json(manifest, cfg)
-        if receipt_ok(stage_dir(cfg, "finish")):
-            for stage, count, *_ in jobs(args, cfg):
-                for i in range(count):
-                    completed(cfg, stage, i)
-            print("Run already complete:", out / "results")
-            return
-        if executor == "slurm" or journal.exists():
-            require(shutil.which("squeue"), "Prior SLURM submissions exist; verify their terminal status on the original cluster before resuming")
-            require(not active_jobs(cfg), "This output already has active PACHA jobs; inspect squeue before relaunching")
-        ensure_no_active_task_locks(state)
-        if executor == "slurm":
-            run_slurm(args, cfg, snapshot, manifest, journal)
-        else:
-            run_local(args, cfg, budget, snapshot, manifest)
-
-
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    try:
-        if argv and argv[0] == "_worker":
-            require(len(argv) == 5 and argv[2] in STAGES and int(argv[4]) >= 0, "Invalid internal worker invocation")
-            worker(argv[1], argv[2], positive(argv[3]), int(argv[4]))
-        elif argv and argv[0] == "_local_worker":
-            require(len(argv) == 5 and argv[2] in STAGES and int(argv[4]) >= 0, "Invalid local worker invocation")
-            worker(argv[1], argv[2], positive(argv[3]), task_index=int(argv[4]))
-        else:
-            launch(parser().parse_args(argv))
+        launch(parser().parse_args(argv))
         return 0
     except KeyboardInterrupt:
         print("PACHA interrupted; completed stages remain available for restart", file=sys.stderr)
@@ -1141,6 +817,8 @@ def main(argv=None):
     except (ValueError, OSError, subprocess.CalledProcessError, KeyError) as exc:
         print(f"PACHA ERROR: {exc}", file=sys.stderr)
         return 1
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":
