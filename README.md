@@ -107,7 +107,7 @@ Both modes output two compressed, indexed FASTAs and a summary per sample; inter
 | `--sample` | Yes | Target sample ID |
 | `--r1` | Yes | Forward FASTQ |
 | `--r2` | Graph only | Reverse FASTQ; omit for VCF-graph |
-| `--genomes` / `--gfa` / `--vcf` | One | Assembly directory or mode-compatible graph |
+| `--genomes` / `--gfa` / `--vcf` | One | Genome assemblies directory or mode-compatible graph |
 | `--reference` | Yes | Reference FASTA |
 | `--output` | Yes | Population project directory |
 | `--threads` | No | CPU threads (default: up to 16) |
