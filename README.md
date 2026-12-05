@@ -6,16 +6,18 @@ PACHA reconstructs two reference-based haplotype FASTAs per sample using a share
 
 ## Installation
 
+A single Conda environment (`pacha`) provides all dependencies for both modes on Linux x86-64. Miniforge or another Conda distribution with the libmamba solver is recommended.
+
 ```bash
 git clone https://github.com/Luna-san-2911/PACHA.git
 cd PACHA
-conda env create -f environment.yml
+CONDA_CHANNEL_PRIORITY=strict conda env create -f environment.yml
 conda activate pacha
 export PATH="$PWD:$PATH"
 PACHA --help
 ```
 
-For an existing installation, update the environment with `conda env update -f environment.yml`.
+For an existing installation, run `git pull` and `CONDA_CHANNEL_PRIORITY=strict conda env update -f environment.yml`. No second environment or Snakemake-managed Conda environments are required.
 
 ## Run PACHA
 

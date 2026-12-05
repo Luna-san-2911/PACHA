@@ -147,8 +147,9 @@ def parser():
     inputs = p.add_argument_group("Inputs")
     inputs.add_argument("--mode", choices=("graph", "vcf-graph"), default="graph", help="Scientific method")
     inputs.add_argument("--sample", required=True, help="Sample ID (one diploid individual)")
-    inputs.add_argument("-1", "--r1", type=Path, required=True, help="Forward paired-end FASTQ")
-    inputs.add_argument("-2", "--r2", type=Path, help="Reverse FASTQ (required for graph; not accepted in vcf-graph)")
+    # Numeric short options confuse argparse when parsing negative numbers.
+    inputs.add_argument("--r1", type=Path, required=True, help="Forward paired-end FASTQ")
+    inputs.add_argument("--r2", type=Path, help="Reverse FASTQ (required for graph; not accepted in vcf-graph)")
     source = inputs.add_mutually_exclusive_group(required=True)
     source.add_argument("-g", "--genomes", type=Path, help="Directory of chromosome-level haplotype FASTAs")
     source.add_argument("--gfa", type=Path, help="Existing whole-genome GFA or GFA.gz (graph mode)")

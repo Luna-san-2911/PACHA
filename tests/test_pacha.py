@@ -44,6 +44,8 @@ class PipelineTests(unittest.TestCase):
     def test_cli_surface(self):
         actual = {flag for action in p.parser()._actions for flag in action.option_strings
                   if flag.startswith("--")}
+        all_flags = {flag for action in p.parser()._actions for flag in action.option_strings}
+        self.assertTrue({"-1", "-2"}.isdisjoint(all_flags))
         self.assertEqual(actual, {"--help", "--version", "--sample", "--r1", "--r2",
             "--mode", "--genomes", "--gfa", "--vcf", "--reference", "--threads", "--output",
             "--segment-length", "--mapping-identity", "--poa-preset", "--min-match",
@@ -68,6 +70,16 @@ class PipelineTests(unittest.TestCase):
                               ("--poa-padding", "-1"), ("--min-gq", "-1"), ("--poa-length", "0")]:
             with self.subTest(option=option), self.assertRaises(ValueError):
                 self.config(self.argv + [option, value])
+
+    def test_negative_thresholds_reach_scientific_validation(self):
+        for option, value in (("--poa-padding", "-0.1"), ("--min-gq", "-1"),
+                              ("--min-mapq", "-2"), ("--min-depth", "-5")):
+            for flag in ([option, value], [f"{option}={value}"]):
+                with self.subTest(flag=flag):
+                    args = p.parser().parse_args(self.argv + flag)
+                    self.assertLess(getattr(args, option[2:].replace("-", "_")), 0)
+                    with self.assertRaises(ValueError):
+                        p.configuration(args)
 
     def test_required_inputs(self):
         for flag in ("--sample", "--r1", "--genomes", "--reference", "--output"):
