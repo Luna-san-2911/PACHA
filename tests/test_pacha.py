@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import shlex
+import shutil
 import pathlib
 import tempfile
 import unittest
@@ -30,9 +31,11 @@ class PipelineTests(unittest.TestCase):
                 (self.reads / f"{name}_R{mate}.fastq").write_text("@r\nACGT\n+\nIIII\n")
         for name in ("a.fa", "b.fa"):
             (self.genomes / name).write_text(">chr1\nACGT\n>chr2\nTGCA\n")
-        self.argv = ["--executor", "slurm", "-m", "graph", "-r", str(self.reads), "-g", str(self.genomes),
+        self.argv = ["--executor", "slurm", "-m", "graph", "--sample", "A",
+                     "--r1", str(self.reads / "A_R1.fastq"), "--r2", str(self.reads / "A_R2.fastq"),
+                     "-g", str(self.genomes),
                      "-ref", str(self.genomes / "a.fa"),
-                     "-t", "32", "-a", "2", "-at", "8", "-o", str(self.root / "out")]
+                     "-t", "32", "-at", "8", "-o", str(self.root / "out")]
 
     def test_dry_run_no_writes(self):
         self.assertEqual(p.main(self.argv + ["--dry-run"]), 0)
@@ -45,27 +48,32 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([j[0] for j in jobs], list(p.STAGES))
         for j in jobs[3:7]:
             cmd = p.submit_command(args, cfg, j, ROOT / "PACHA", self.root / "manifest", "123")
-            self.assertIn("--array=0-2%2", cmd)
+            self.assertFalse(any(x.startswith("--array=") for x in cmd))
+            self.assertEqual(j[1], 1)
             self.assertIn("--cpus-per-task=8", cmd)
             self.assertIn("--dependency=afterok:123", cmd)
         self.assertEqual(jobs[0][1:4], (2, 8, 1))
         self.assertTrue(jobs[0][-1])
         self.assertEqual(jobs[1][1:4], (2, 1, 32))
 
-    def test_ambiguous_mates(self):
-        (self.reads / "A_1.fastq").write_text("read")
-        with self.assertRaises(ValueError):
-            p.discover_reads(self.reads)
+    def test_explicit_reads_ignore_unrelated_files(self):
+        (self.reads / "A_1.fastq").write_text("unrelated")
+        cfg = p.configuration(p.parser().parse_args(self.argv))
+        self.assertEqual([s["name"] for s in cfg["samples"]], ["A"])
+        self.assertEqual(cfg["samples"][0]["r1"]["path"], str(self.reads / "A_R1.fastq"))
 
     def test_missing_mate(self):
         (self.reads / "A_R2.fastq").unlink()
-        with self.assertRaises(ValueError):
-            p.discover_reads(self.reads)
+        with self.assertRaises(OSError):
+            p.configuration(p.parser().parse_args(self.argv))
 
-    def test_legacy_pair(self):
-        for mate in (1, 3):
-            (self.reads / f"D_{mate}.trimmed.fastq.gz").write_text("read")
-        self.assertEqual(len(p.discover_reads(self.reads)), 4)
+    def test_required_reads(self):
+        for flag in ("--sample", "--r1", "--r2"):
+            argv = self.argv.copy()
+            idx = argv.index(flag)
+            del argv[idx:idx+2]
+            with self.assertRaises(SystemExit):
+                p.parser().parse_args(argv)
 
     def test_chromosome_mismatch(self):
         (self.genomes / "b.fa").write_text(">chr3\nACGT\n")
@@ -218,21 +226,24 @@ class PipelineTests(unittest.TestCase):
                 p.configure_execution(args)
 
     def test_local_default_threads(self):
-        args = p.parser().parse_args(["--executor", "local", "-m", "graph", "-r", str(self.reads),
+        args = p.parser().parse_args(["--executor", "local", "--sample", "A",
+            "--r1", str(self.reads / "A_R1.fastq"), "--r2", str(self.reads / "A_R2.fastq"),
             "-g", str(self.genomes), "-ref", str(self.genomes / "a.fa"), "-o", str(self.root / "out")])
         with patch.object(p, "available_cpus", return_value=4):
             self.assertEqual(p.configure_execution(args), ("local", 4))
-        self.assertEqual((args.threads, args.array_threads, args.array), (4, 4, 1))
+        self.assertEqual((args.threads, args.array_threads), (4, 4))
 
     def test_local_concurrency_cpu_and_memory(self):
         args = p.parser().parse_args(self.argv + ["--executor", "local", "--local-cpus", "32",
-            "--local-memory", "64G", "--mem", "16G", "-a", "10"])
+            "--local-memory", "64G", "--mem", "16G"])
         with patch.object(p, "available_cpus", return_value=64):
             _, budget = p.configure_execution(args)
         cfg = p.configuration(args)
         align = next(j for j in p.jobs(args, cfg) if j[0] == "align")
-        self.assertEqual(p.local_concurrency(args, align, budget), 3)
-        self.assertEqual(p.local_concurrency(args, align, 16), 2)
+        self.assertEqual(p.local_concurrency(args, align, budget), 1)
+        self.assertEqual(p.local_concurrency(args, align, 16), 1)
+        prepare = next(j for j in p.jobs(args, cfg) if j[0] == "prepare")
+        self.assertEqual(p.local_concurrency(args, prepare, budget), 2)
         args.local_memory = "16G"
         self.assertEqual(p.local_concurrency(args, align, budget), 1)
         args.local_memory = "8G"
@@ -340,57 +351,181 @@ class PipelineTests(unittest.TestCase):
         task.assert_called_once_with(cfg, "prepare", 1, 1)
 
 
-    def sheet_args(self, sheet):
-        argv = self.argv.copy()
-        idx = argv.index("-r")
-        argv[idx:idx+2] = ["--sample-sheet", str(sheet)]
-        return argv
-
-    def test_sample_sheet_arbitrary_filenames(self):
-        (self.reads / "a forward.fastq").write_text("@r\nACGT\n+\nIIII\n")
-        (self.reads / "arbitrary-reverse.fq").write_text("@r\nACGT\n+\nIIII\n")
-        sheet = self.root / "samples.tsv"
-        sheet.write_text("sample\tr1\tr2\nPlant-X.7\treads/a forward.fastq\treads/arbitrary-reverse.fq\n")
-        cfg = p.configuration(p.parser().parse_args(self.sheet_args(sheet)))
+    def test_arbitrary_read_names(self):
+        forward = self.reads / "a forward.fastq"
+        reverse = self.reads / "arbitrary-reverse.fq"
+        for f in (forward, reverse):
+            f.write_text("@r\nACGT\n+\nIIII\n")
+        cfg = p.configuration(p.parser().parse_args(self.argv + [
+            "--sample", "Plant-X.7", "--r1", str(forward), "--r2", str(reverse)]))
         self.assertEqual(len(cfg["samples"]), 1)
-        sample = cfg["samples"][0]
-        self.assertEqual(sample["name"], "Plant-X.7")
-        self.assertEqual(sample["r1"]["path"], str(self.reads / "a forward.fastq"))
+        self.assertEqual(cfg["samples"][0]["name"], "Plant-X.7")
+        self.assertEqual(cfg["samples"][0]["r1"]["path"], str(forward))
         self.assertEqual(p.stage_dir(cfg, "align", 0).name, "Plant-X.7")
 
-    def test_sample_sheet_rejects_duplicate_reads(self):
-        sheet = self.root / "samples.tsv"
-        sheet.write_text("sample\tr1\tr2\nA\treads/A_R1.fastq\treads/A_R2.fastq\n"
-                         "B\treads/A_R1.fastq\treads/B_R2.fastq\n")
-        with self.assertRaisesRegex(ValueError, "assigned more than once"):
-            p.configuration(p.parser().parse_args(self.sheet_args(sheet)))
+    def test_same_mate_and_hardlink_rejected(self):
+        r1 = self.reads / "A_R1.fastq"
+        alias = self.reads / "alias.fq"
+        os.link(r1, alias)
+        for r2 in (r1, alias):
+            with self.assertRaisesRegex(ValueError, "different files"):
+                p.configuration(p.parser().parse_args(self.argv + ["--r2", str(r2)]))
 
-    def test_sample_sheet_rejects_unsafe_id_and_bad_header(self):
-        sheet = self.root / "samples.tsv"
-        sheet.write_text("name\tforward\treverse\nA\treads/A_R1.fastq\treads/A_R2.fastq\n")
-        with self.assertRaisesRegex(ValueError, "header"):
-            p.read_sample_sheet(sheet)
-        sheet.write_text("sample\tr1\tr2\n../A\treads/A_R1.fastq\treads/A_R2.fastq\n")
+    def test_unsafe_sample_id(self):
         with self.assertRaisesRegex(ValueError, "Invalid sample ID"):
-            p.read_sample_sheet(sheet)
+            p.configuration(p.parser().parse_args(self.argv + ["--sample", "../A"]))
 
-    def test_concurrent_samples_aliases_and_native_throttle(self):
-        args = p.parser().parse_args(self.argv + ["--concurrent-samples", "1",
-            "--sample-threads", "4", "--array-batch-size", "2"])
-        self.assertEqual((args.array, args.array_threads), (1, 4))
+    def gfa_args(self, graph, prefix=None):
+        argv = self.argv.copy()
+        idx = argv.index("-g")
+        argv[idx:idx+2] = ["--gfa", str(graph)]
+        if prefix is not None:
+            argv += ["--reference-prefix", prefix]
+        return argv
+
+    def write_gfa(self, paths=None, compressed=False):
+        graph = self.root / ("graph.gfa.gz" if compressed else "graph.gfa")
+        data = ("H\tVN:Z:1.1\nS\t1\tACGT\nS\t2\tTGCA\n" +
+                (paths if paths is not None else "P\tchr1\t1+\t*\nP\tchr2\t2+\t*\n"))
+        if compressed:
+            with gzip.open(graph, "wt") as f:
+                f.write(data)
+        else:
+            graph.write_text(data)
+        return graph
+
+    def test_gfa_plan_skips_graph_and_panel_preparation(self):
+        graph = self.write_gfa()
+        args = p.parser().parse_args(self.gfa_args(graph))
+        cfg = p.configuration(args)
+        self.assertEqual(len(cfg["genomes"]), 1)
+        self.assertEqual(cfg["gfa"], p.fingerprint(graph))
+        self.assertEqual([j[0] for j in p.jobs(args, cfg)], [
+            "prepare", "index", "align", "call", "phase", "consensus", "finish"])
+        self.assertEqual(p.jobs(args, cfg)[0][1], 1)
+        self.assertTrue(all(not j[-1] for j in p.jobs(args, cfg)))
+        self.assertEqual(p.main(self.gfa_args(graph) + ["--dry-run"]), 0)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_gfa_and_genomes_are_exclusive(self):
+        graph = self.write_gfa()
+        with self.assertRaises(SystemExit):
+            p.parser().parse_args(self.argv + ["--gfa", str(graph)])
+        with self.assertRaisesRegex(ValueError, "--reference-prefix requires --gfa"):
+            p.configuration(p.parser().parse_args(self.argv + ["--reference-prefix", "Ref#1#"]))
+
+    def test_gfa_requires_no_pggb_or_odgi(self):
+        graph = self.write_gfa()
+        args = p.parser().parse_args(self.gfa_args(graph) + ["--executor", "local"])
+        def which(name):
+            return None if name in ("pggb", "odgi", "sbatch", "squeue") else "/bin/tool"
+        with patch.object(p.shutil, "which", side_effect=which), \
+             patch.object(p, "available_cpus", return_value=32), \
+             patch.object(p, "run_local") as local:
+            p.launch(args)
+        local.assert_called_once()
+
+    def test_gfa_reference_aliases_preserve_input(self):
+        graph = self.write_gfa("P\tRef#1#chr1\t1+\t0M\nW\tRef\t1\tchr2\t0\t4\t<2\n", compressed=True)
+        original = graph.read_bytes()
+        cfg = p.configuration(p.parser().parse_args(self.gfa_args(graph, "Ref#1#")))
+        dest = self.root / "aliased.gfa"
+        p.external_reference_gfa(cfg, dest, {"chr1": 4, "chr2": 4})
+        result = dest.read_text()
+        self.assertIn("P\tRef#1#chr1\t1+\t0M\n", result)
+        self.assertIn("W\tRef\t1\tchr2\t0\t4\t<2\n", result)
+        self.assertIn("P\tPACHA_REF#1#chr1\t1+\t0M\n", result)
+        self.assertIn("P\tPACHA_REF#1#chr2\t2-\t*\n", result)
+        self.assertEqual(graph.read_bytes(), original)
+
+    def test_gfa_rejects_missing_duplicate_fragmented_or_overlapping_path(self):
+        for paths, message in [
+            ("P\tchr1\t1+\t*\n", "Missing GFA reference paths"),
+            ("P\tchr1\t1+\t*\nP\tchr1\t1+\t*\n", "Duplicate or fragmented"),
+            ("P\tchr1\t1+\t2M\n", "zero overlaps"),
+            ("W\tRef\t1\tchr1\t1\t4\t>1\n", "not full-length"),
+            ("P\tPACHA_REF#1#chr1\t1+\t*\n", "reserved PACHA reference prefix"),
+        ]:
+            with self.subTest(message=message):
+                graph = self.write_gfa(paths)
+                cfg = p.configuration(p.parser().parse_args(self.gfa_args(
+                    graph, "Ref#1#" if paths.startswith("W") else None)))
+                with self.assertRaisesRegex(ValueError, message):
+                    p.external_reference_gfa(cfg, self.root / "alias.gfa", {"chr1": 4, "chr2": 4})
+
+    def test_gfa_reference_sequence_verification(self):
+        graph = self.write_gfa()
+        cfg = p.configuration(p.parser().parse_args(self.gfa_args(graph)))
+        for sequence, matches in (("AC\nGT", True), ("ACGA", False)):
+            def fake_run(cmd, stdout=None, **kwargs):
+                self.assertEqual(cmd[:2], ["vg", "paths"])
+                pathlib.Path(stdout).write_text(
+                    f">PACHA_REF#1#chr1\n{sequence}\n>PACHA_REF#1#chr2\nTGCA\n")
+            with patch.object(p, "run", side_effect=fake_run):
+                if matches:
+                    p.verify_external_reference(cfg, self.root, self.genomes / "a.fa")
+                else:
+                    with self.assertRaisesRegex(ValueError, "do not match"):
+                        p.verify_external_reference(cfg, self.root, self.genomes / "a.fa")
+
+    def test_gfa_index_uses_existing_graph(self):
+        graph = self.write_gfa()
+        cfg = p.configuration(p.parser().parse_args(self.gfa_args(graph)))
+        work = self.root / "index"
+        work.mkdir()
+        prep = self.root / "prep"
+        prep.mkdir()
+        shutil.copyfile(self.genomes / "a.fa", prep / "reference.fa")
+        (prep / "reference.fa.fai").write_text("chr1\t4\t6\t4\t5\nchr2\t4\t17\t4\t5\n")
+        commands = []
+        def fake_run(cmd, stdout=None, **kwargs):
+            commands.append(cmd)
+            if cmd[:2] == ["vg", "paths"]:
+                pathlib.Path(stdout).write_text(">PACHA_REF#1#chr1\nACGT\n>PACHA_REF#1#chr2\nTGCA\n")
+            elif cmd[:2] == ["vg", "deconstruct"]:
+                pathlib.Path(stdout).write_text("vcf")
+            elif cmd[:2] == ["bcftools", "sort"]:
+                (work / "pangenome.vcf.gz").write_text("vcf")
+            elif cmd[:2] == ["bcftools", "index"]:
+                (work / "pangenome.vcf.gz.tbi").write_text("index")
+            elif cmd[:2] == ["vg", "autoindex"]:
+                for suffix in (".giraffe.gbz", ".dist", ".shortread.withzip.min", ".shortread.zipcodes"):
+                    (work / ("pangenome" + suffix)).write_text("index")
+        with patch.object(p, "reference_inputs", return_value=prep), \
+             patch.object(p, "run", side_effect=fake_run), \
+             patch.object(p, "vcf_check", return_value=["some_sample"]), \
+             patch.object(p, "capture", return_value="chr1\nchr2\n"):
+            files = p.index_graph(cfg, work, 0, 4)
+        self.assertEqual([c[:2] for c in commands], [
+            ["vg", "paths"], ["vg", "deconstruct"], ["bcftools", "sort"],
+            ["bcftools", "index"], ["vg", "autoindex"]])
+        self.assertIn("reference.gfa", files)
+        self.assertNotIn("merged.og", files)
+        self.assertIn(p.EXTERNAL_REF_PREFIX, commands[1])
+
+    @unittest.skipUnless(shutil.which("vg"), "requires installed VG")
+    def test_real_vg_reference_paths(self):
+        graph = self.write_gfa("P\tRef#1#chr1\t1+\t*\nW\tRef\t1\tchr2\t0\t4\t>2\n")
+        cfg = p.configuration(p.parser().parse_args(self.gfa_args(graph, "Ref#1#")))
+        p.external_reference_gfa(cfg, self.root / "reference.gfa", {"chr1": 4, "chr2": 4})
+        p.verify_external_reference(cfg, self.root, self.genomes / "a.fa")
+
+    def test_sample_jobs_are_not_arrays(self):
+        args = p.parser().parse_args(self.argv + ["--sample-threads", "4", "--array-batch-size", "2"])
         cfg = p.configuration(args)
         for stage in ("align", "call", "phase", "consensus"):
             batches = [(j, offset) for j, offset in p.job_batches(args, cfg) if j[0] == stage]
-            self.assertEqual([(j[1], offset) for j, offset in batches], [(2, 0), (1, 2)])
-            for j, offset in batches:
-                cmd = p.submit_command(args, cfg, j, ROOT / "PACHA", self.root / "manifest", "123", offset)
-                self.assertIn(f"--array=0-{j[1]-1}%1", cmd)
-                self.assertIn("--cpus-per-task=4", cmd)
-                self.assertIn("--dependency=afterok:123", cmd)
+            self.assertEqual(len(batches), 1)
+            j, offset = batches[0]
+            self.assertEqual((j[1], offset), (1, 0))
+            cmd = p.submit_command(args, cfg, j, ROOT / "PACHA", self.root / "manifest", "123", offset)
+            self.assertFalse(any(x.startswith("--array=") for x in cmd))
+            self.assertIn("--cpus-per-task=4", cmd)
+            self.assertIn("--dependency=afterok:123", cmd)
 
     def test_existing_allocation_auto_never_submits_children(self):
         args = p.parser().parse_args(self.argv + ["--executor", "auto",
-            "--concurrent-samples", "3", "--sample-threads", "8"])
+            "--sample-threads", "8"])
         env = {"SLURM_JOB_ID": "123", "SLURM_CPUS_PER_TASK": "32",
                "SLURM_NTASKS": "1", "SLURM_JOB_NUM_NODES": "1"}
         with patch.dict(os.environ, env, clear=True), \
@@ -403,11 +538,11 @@ class PipelineTests(unittest.TestCase):
         local.assert_called_once()
         self.assertFalse((self.root / "out" / ".pacha" / "jobs.json").exists())
 
-    def test_outer_slurm_array_rejected(self):
+    def test_outer_slurm_array_allowed_for_independent_sample(self):
         args = p.parser().parse_args(self.argv + ["--executor", "local"])
-        with patch.dict(os.environ, {"SLURM_JOB_ID": "123", "SLURM_ARRAY_TASK_ID": "0"}, clear=True):
-            with self.assertRaisesRegex(ValueError, "one sbatch job"):
-                p.configure_execution(args)
+        with patch.dict(os.environ, {"SLURM_JOB_ID": "123", "SLURM_ARRAY_TASK_ID": "7"}, clear=True), \
+             patch.object(p, "available_cpus", return_value=32):
+            self.assertEqual(p.configure_execution(args), ("local", 32))
 
     def test_repository_no_archived_cluster_scripts(self):
         self.assertFalse((ROOT / "legacy").exists())
