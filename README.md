@@ -1,8 +1,8 @@
 # PACHA
 
-**Pangenome-aware chromosome level haplotype assembler from short reads.**
+**Pangenome-aware chromosome level haplotype assembler**
 
-PACHA reconstructs two haplotype FASTAs per sample using a shared pangenome. 
+PACHA reconstructs two haplotype FASTAs per sample from short reads using a shared pangenome. 
 
 ## Complementary approaches
 
