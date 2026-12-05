@@ -4,6 +4,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import os
+import multiprocessing
 import pathlib
 import shutil
 import tempfile
@@ -43,11 +44,13 @@ class PipelineTests(unittest.TestCase):
     def test_cli_surface(self):
         actual = {flag for action in p.parser()._actions for flag in action.option_strings
                   if flag.startswith("--")}
+        all_flags = {flag for action in p.parser()._actions for flag in action.option_strings}
+        self.assertTrue({"-1", "-2"}.isdisjoint(all_flags))
         self.assertEqual(actual, {"--help", "--version", "--sample", "--r1", "--r2",
-            "--genomes", "--gfa", "--reference", "--threads", "--output",
+            "--mode", "--genomes", "--gfa", "--vcf", "--reference", "--threads", "--output",
             "--segment-length", "--mapping-identity", "--poa-preset", "--min-match",
             "--poa-length", "--poa-padding", "--min-aln-identity", "--min-mapq",
-            "--min-qual", "--min-gq", "--min-depth"})
+            "--min-qual", "--min-gq", "--min-depth", "--asm-preset", "--kmer-size"})
 
     def test_scientific_defaults_and_overrides(self):
         defaults = dict(segment_length=20000, mapping_identity=90, poa_preset="asm20",
@@ -68,8 +71,18 @@ class PipelineTests(unittest.TestCase):
             with self.subTest(option=option), self.assertRaises(ValueError):
                 self.config(self.argv + [option, value])
 
+    def test_negative_thresholds_reach_scientific_validation(self):
+        for option, value in (("--poa-padding", "-0.1"), ("--min-gq", "-1"),
+                              ("--min-mapq", "-2"), ("--min-depth", "-5")):
+            for flag in ([option, value], [f"{option}={value}"]):
+                with self.subTest(flag=flag):
+                    args = p.parser().parse_args(self.argv + flag)
+                    self.assertLess(getattr(args, option[2:].replace("-", "_")), 0)
+                    with self.assertRaises(ValueError):
+                        p.configuration(args)
+
     def test_required_inputs(self):
-        for flag in ("--sample", "--r1", "--r2", "--genomes", "--reference", "--output"):
+        for flag in ("--sample", "--r1", "--genomes", "--reference", "--output"):
             argv = self.argv.copy()
             idx = argv.index(flag)
             del argv[idx:idx+2]
@@ -191,7 +204,7 @@ class PipelineTests(unittest.TestCase):
                 (work / "data").write_text("ok")
                 return ["data"]
             return worker
-        return {stage: make_worker(stage) for stage in p.STAGES}
+        return {stage: make_worker(stage) for stage in p.WORKERS}
 
     def test_launch_sequence_resume_and_manifest_guard(self):
         args = p.parser().parse_args(self.argv)
@@ -242,6 +255,208 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             p.parser().parse_args(self.argv + ["--gfa", str(graph)])
 
+    def vcf_args(self, graph):
+        argv = self.argv.copy()
+        idx = argv.index("--r2")
+        del argv[idx:idx+2]
+        idx = argv.index("--genomes")
+        argv[idx:idx+2] = ["--vcf", str(graph)]
+        return argv + ["--mode", "vcf-graph"]
+
+    def write_vcf(self, records=None, compressed=False):
+        path = self.root / ("panel.vcf.gz" if compressed else "panel.vcf")
+        header = ("##fileformat=VCFv4.2\n"
+                  "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+                  "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n")
+        if records is None:
+            records = "chr1\t2\t.\tA\tC\t.\tPASS\t.\tGT\t0|1\n"
+        if compressed:
+            with gzip.open(path, "wt") as out:
+                out.write(header + records)
+        else:
+            path.write_text(header + records)
+        return path
+
+    def test_mode_input_contract(self):
+        argv = self.argv.copy()
+        idx = argv.index("--r2")
+        del argv[idx:idx+2]
+        with self.assertRaisesRegex(ValueError, "requires --r2"):
+            self.config(argv)
+        vcf = self.write_vcf(compressed=True)
+        cfg = self.config(self.vcf_args(vcf))
+        self.assertEqual(cfg["sample"].keys(), {"name", "r1"})
+        self.assertEqual(cfg["mode"], "vcf-graph")
+        self.assertEqual([s for s, _ in p.tasks(cfg)],
+                         ["prepare", "pangenie_index", "pangenie", "consensus", "finish"])
+        self.assertEqual(cfg["options"], {"asm_preset": "asm20", "kmer_size": 31})
+        with self.assertRaisesRegex(ValueError, "omit --r2"):
+            self.config(self.vcf_args(vcf) + ["--r2", str(self.reads / "A_R2.fastq")])
+        with self.assertRaisesRegex(ValueError, "--vcf requires"):
+            self.config(self.vcf_args(vcf) + ["--mode", "graph", "--r2", str(self.reads / "A_R2.fastq")])
+        with self.assertRaisesRegex(ValueError, "--gfa requires"):
+            gfa_argv = self.gfa_args(self.write_gfa("P\tchr1\t1+\t*\n"))
+            mate = gfa_argv.index("--r2")
+            del gfa_argv[mate:mate+2]
+            self.config(gfa_argv + ["--mode", "vcf-graph"])
+
+    def test_assembly_pairs_and_source_reference(self):
+        panel = self.root / "panel"
+        panel.mkdir()
+        for name in ("P.hap1.Chr01_15.fa", "P.hap2.Chr01_15.fa"):
+            (panel / name).write_text(self.ref.read_text())
+        argv = self.argv.copy()
+        idx = argv.index("--r2")
+        del argv[idx:idx+2]
+        argv += ["--mode", "vcf-graph", "--genomes", str(panel)]
+        cfg = self.config(argv)
+        self.assertEqual(list(cfg["pairs"]), ["P.Chr01_15"])
+        self.assertEqual([cfg["genomes"][i]["filename"] for i in cfg["pairs"]["P.Chr01_15"]],
+                         ["P.hap1.Chr01_15.fa", "P.hap2.Chr01_15.fa"])
+        self.assertIn(("vcf_build", 0), list(p.shared_tasks(cfg)))
+        (panel / "P.hap2.Chr01_15.fa").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing source haplotype"):
+            self.config(argv)
+
+    def test_shared_graph_reuse_for_new_samples(self):
+        calls = []
+        cfg = self.config()
+        argv_b = self.argv + ["--sample", "B", "--r1", str(self.reads / "B_R1.fastq"),
+                              "--r2", str(self.reads / "B_R2.fastq"), "--min-gq", "33"]
+        cfg_b = self.config(argv_b)
+        self.assertEqual(p.shared_config(cfg), p.shared_config(cfg_b))
+        self.assertNotEqual(cfg["output"], cfg_b["output"])
+        with patch.object(p.shutil, "which", return_value="/bin/tool"), \
+             patch.dict(p.WORKERS, self.fake_workers(calls)), patch.dict(os.environ):
+            p.launch(p.parser().parse_args(self.argv))
+            calls.clear()
+            p.launch(p.parser().parse_args(argv_b))
+            self.assertEqual(calls, [(stage, i, 1) for stage, i in p.sample_tasks(cfg_b)])
+            with self.assertRaisesRegex(ValueError, "Incompatible"):
+                p.launch(p.parser().parse_args(argv_b + ["--segment-length", "5000"]))
+
+    def test_shared_pangenie_reuse_and_mode_isolation(self):
+        calls = []
+        argv = self.vcf_args(self.write_vcf())
+        cfg = self.config(argv)
+        argv_b = argv + ["--sample", "B", "--r1", str(self.reads / "B_R1.fastq")]
+        with patch.object(p.shutil, "which", return_value="/bin/tool"), \
+             patch.object(p, "pangenie_version"), \
+             patch.dict(p.WORKERS, self.fake_workers(calls)), patch.dict(os.environ):
+            p.launch(p.parser().parse_args(argv))
+            calls.clear()
+            p.launch(p.parser().parse_args(argv_b))
+            self.assertEqual(calls, [(stage, i, 1) for stage, i in p.sample_tasks(cfg)])
+            with self.assertRaisesRegex(ValueError, "Incompatible"):
+                p.launch(p.parser().parse_args(argv_b + ["--kmer-size", "21"]))
+        self.assertNotEqual(self.config()["shared_output"], cfg["shared_output"])
+
+    def test_concurrent_samples_build_shared_index_once(self):
+        # Actual separate Linux processes exercising flock and atomic receipts.
+        ctx = multiprocessing.get_context("fork")
+        entered, release, second_started = ctx.Event(), ctx.Event(), ctx.Event()
+        history = self.root / "history.txt"
+        argv = self.vcf_args(self.write_vcf())
+        argv_b = argv + ["--sample", "B", "--r1", str(self.reads / "B_R1.fastq")]
+        def make_worker(stage):
+            def worker(cfg, work, index, threads):
+                if stage == "pangenie_index":
+                    entered.set()
+                    if not release.wait(15):
+                        raise RuntimeError("test timeout")
+                with open(history, "a") as out:
+                    out.write(stage + ":" + cfg["sample"]["name"] + "\n")
+                (work / "data").write_text("ok")
+                return ["data"]
+            return worker
+        def launch(args, started=None):
+            if started is not None:
+                started.set()
+            p.launch(p.parser().parse_args(args))
+        workers = {s: make_worker(s) for s in p.WORKERS}
+        with patch.object(p.shutil, "which", return_value="/bin/tool"), \
+             patch.object(p, "pangenie_version"), patch.dict(p.WORKERS, workers):
+            a = ctx.Process(target=launch, args=(argv,))
+            b = ctx.Process(target=launch, args=(argv_b, second_started))
+            a.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                b.start()
+                self.assertTrue(second_started.wait(10))
+                release.set()
+                a.join(20)
+                b.join(20)
+                self.assertEqual((a.exitcode, b.exitcode), (0, 0))
+            finally:
+                release.set()
+                for process in (a, b):
+                    if process.pid is not None and process.is_alive():
+                        process.terminate()
+                        process.join(5)
+        lines = history.read_text().splitlines()
+        self.assertEqual(sum(x.startswith("pangenie_index:") for x in lines), 1)
+        self.assertIn("pangenie:A", lines)
+        self.assertIn("pangenie:B", lines)
+        self.assertTrue(p.receipt_ok(p.stage_dir(self.config(argv_b), "finish")))
+
+    def test_panel_validation_and_gt_only(self):
+        panel = self.write_vcf("chr1\t100\t.\tA\tC,G\t.\tPASS\t.\tGT:PS\t1|.:100\n"
+                               "chr1\t101\t.\tA\tT\t.\tPASS\t.\tGT:PS\t0|1:100\n"
+                               "chr2\t1\t.\tA\tC\t.\tPASS\t.\tGT\t0|1\n")
+        lengths = {"chr1": 200, "chr2": 200}
+        counts, chromosomes = p.validate_bubbles(panel, lengths, kmer_size=31)
+        self.assertEqual((counts["records"], counts["indexable_records"], chromosomes), (3, 2, ["chr1"]))
+        dest = self.root / "gt.vcf"
+        p.panel_gt_only(panel, dest)
+        records = [line for line in dest.read_text().splitlines() if not line.startswith("#")]
+        self.assertTrue(records[0].endswith("\tGT\t1|."))
+        self.assertTrue(records[1].endswith("\tGT\t0|1"))
+        for rec, message in [
+            ("chr1\t100\t.\tA\tC\t.\tPASS\t.\tGT\t0/1\n", "Unphased"),
+            ("chr1\t100\t.\tA\t<DEL>\t.\tPASS\t.\tGT\t0|1\n", "sequence-resolved"),
+            ("chr1\t100\t.\tAA\tC\t.\tPASS\t.\tGT\t0|1\nchr1\t101\t.\tA\tT\t.\tPASS\t.\tGT\t0|1\n", "Overlapping"),
+            ("chr1\t100\t.\tA\tC\t.\tPASS\t.\tGT:PS\t0|1:100\nchr1\t101\t.\tA\tT\t.\tPASS\t.\tGT:PS\t0|1:101\n", "multiple phase blocks"),
+        ]:
+            with self.subTest(rec=rec), self.assertRaisesRegex(ValueError, message):
+                p.validate_bubbles(self.write_vcf(rec), lengths)
+
+    def test_pangenie_r1_only_native_phasing(self):
+        reads = self.root / "reads.fastq.gz"
+        with gzip.open(reads, "wt") as out:
+            out.write("@r\nACGT\n+\nIIII\n")
+        cfg = self.config(self.vcf_args(self.write_vcf()) + ["--r1", str(reads)])
+        work = self.root / "work"
+        work.mkdir()
+        idx = self.root / "index"
+        idx.mkdir()
+        prep = self.root / "prep"
+        prep.mkdir()
+        shutil.copyfile(self.ref, prep / "reference.fa")
+        shutil.copyfile(str(self.ref) + ".fai", prep / "reference.fa.fai")
+        commands = []
+        def fake_run(cmd, stdout=None, **kwargs):
+            commands.append(cmd)
+            if cmd[0] == "PanGenie":
+                self.assertEqual(pathlib.Path(cmd[cmd.index("-i")+1]).read_text(), "@r\nACGT\n+\nIIII\n")
+                self.assertIn("-p", cmd)
+                self.assertNotIn("-g", cmd)
+                self.assertNotIn("-u", cmd)
+                (work / "A_phasing.vcf").write_text(
+                    "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\n"
+                    "chr1\t2\t.\tA\tC\t.\tPASS\t.\tGT\t1|.\n")
+            elif cmd[:2] == ["bcftools", "sort"]:
+                (work / "phased.vcf.gz").write_text("vcf")
+            elif cmd[:2] == ["bcftools", "index"]:
+                (work / "phased.vcf.gz.tbi").write_text("index")
+        with patch.object(p, "completed", return_value=idx), \
+             patch.object(p, "reference_inputs", return_value=prep), \
+             patch.object(p, "run", side_effect=fake_run), patch.object(p, "vcf_check"):
+            files = p.pangenie(cfg, work, 0, 1)
+        self.assertIn("phased.vcf.gz", files)
+        self.assertFalse((work / "reads.fastq").exists())
+        self.assertEqual(p.load(work / "phasing_summary.json")["called_alleles"], 1)
+        self.assertEqual([c[:2] for c in commands[1:]], [["bcftools", "sort"], ["bcftools", "index"]])
+
     def gfa_args(self, graph):
         argv = self.argv.copy()
         idx = argv.index("--genomes")
@@ -284,7 +499,7 @@ class PipelineTests(unittest.TestCase):
                                "P\tOther#1#chr1\t4+\t*\nP\tOther#1#chr2\t2+\t*\n")
         result, mapping = self.select_reference(graph)
         self.assertEqual(mapping, {"chr1": "chr1", "chr2": "chr2"})
-        self.assertIn("P\tPACHA_REF#1#chr1\t1+\t*\n", result)
+        self.assertIn("P\tPACHA_REF#chr1\t1+\t*\n", result)
         self.assertNotIn(p.CANDIDATE_PREFIX, result)
 
     def test_auto_reference_matches_pansn_and_walks(self):
@@ -293,8 +508,8 @@ class PipelineTests(unittest.TestCase):
         original = graph.read_bytes()
         result, mapping = self.select_reference(graph)
         self.assertEqual(mapping, {"chr1": "Ref#1#chr1", "chr2": "Ref#1#chr2"})
-        self.assertIn("P\tPACHA_REF#1#chr1\t1+\t0M\n", result)
-        self.assertIn("P\tPACHA_REF#1#chr2\t2-\t*\n", result)
+        self.assertIn("P\tPACHA_REF#chr1\t1+\t0M\n", result)
+        self.assertIn("P\tPACHA_REF#chr2\t2-\t*\n", result)
         self.assertNotIn(p.CANDIDATE_PREFIX, result)
         self.assertEqual(graph.read_bytes(), original)
 
@@ -303,7 +518,7 @@ class PipelineTests(unittest.TestCase):
                                "W\tRef\t1\tchr1\t0\t4\t<3\nP\tRef#1#chr2\t2+\t*\n")
         result, mapping = self.select_reference(graph)
         self.assertEqual(mapping["chr1"], "Ref#1#chr1")
-        self.assertIn("P\tPACHA_REF#1#chr1\t3-\t*\n", result)
+        self.assertIn("P\tPACHA_REF#chr1\t3-\t*\n", result)
 
     def test_auto_reference_rejects_incomplete_and_mismatched_paths(self):
         for paths, message in [
@@ -312,7 +527,7 @@ class PipelineTests(unittest.TestCase):
             ("P\tchr1\t1+\t2M\nP\tchr2\t2+\t*\n", "No complete"),
             ("W\tA\t1\tchr1\t1\t4\t>1\nP\tA#1#chr2\t2+\t*\n", "No complete"),
             ("P\tchr1\t3+\t*\nP\tchr2\t2+\t*\n", "do not match"),
-            ("P\tPACHA_REF#1#chr1\t1+\t*\n", "reserved PACHA"),
+            ("P\tPACHA_REF#chr1\t1+\t*\n", "reserved PACHA"),
         ]:
             with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, message):
                 self.select_reference(self.write_gfa(paths))
@@ -367,6 +582,57 @@ class PipelineTests(unittest.TestCase):
         dest = self.root / "reference.gfa"
         p.external_reference_gfa(cfg, dest, self.ref)
         self.assertEqual(p.load(self.root / "reference_paths.json")["chr1"], "Ref#1#chr1")
+        # Verify the final aliases are not silently renamed as haplotype paths.
+        expected = {p.EXTERNAL_REF_PREFIX + chrom: digest
+                    for chrom, digest in p.fasta_digests(self.ref).items()}
+        self.assertEqual(p.graph_path_digests(dest, p.EXTERNAL_REF_PREFIX), expected)
+
+    def test_built_graph_reference_aliases(self):
+        cfg = self.config()
+        work = self.root / "built"
+        work.mkdir()
+        records = ["H\tVN:Z:1.1", "S\t1\tAAGC", "S\t2\tTGCA"]
+        for genome in cfg["genomes"]:
+            for chrom, node in (("chr1", "1"), ("chr2", "2")):
+                records.append(f"P\t{genome['id']}#1#{chrom}\t{node}+\t*")
+        def fake_run(cmd, stdout=None, **kwargs):
+            if cmd[:2] == ["odgi", "view"]:
+                pathlib.Path(stdout).write_text("\n".join(records) + "\n")
+        with patch.object(p, "completed", return_value=work), \
+             patch.object(p, "run", side_effect=fake_run):
+            p.built_reference_gfa(cfg, work, 1)
+        result = (work / "reference.gfa").read_text()
+        for record in records:
+            self.assertIn(record + "\n", result)
+        self.assertIn("P\tPACHA_REF#chr1\t1+\t*\n", result)
+        self.assertIn("P\tPACHA_REF#chr2\t2+\t*\n", result)
+        self.assertNotIn("PACHA_REF#1#", result)
+
+    @unittest.skipUnless(shutil.which("vg"), "requires installed VG")
+    def test_real_vg_deconstruct_reference_alias(self):
+        # A small connected graph with a single SNP bubble.
+        reference = self.root / "single.fa"
+        reference.write_text(">chr1\nAACGCC\n")
+        pathlib.Path(str(reference) + ".fai").write_text("chr1\t6\t6\t6\t7\n")
+        graph = self.root / "bubble.gfa"
+        graph.write_text(
+            "H\tVN:Z:1.1\n"
+            "S\t1\tAAC\nS\t2\tG\nS\t3\tT\nS\t4\tCC\n"
+            "L\t1\t+\t2\t+\t0M\nL\t1\t+\t3\t+\t0M\n"
+            "L\t2\t+\t4\t+\t0M\nL\t3\t+\t4\t+\t0M\n"
+            "P\tRef#1#chr1\t1+,2+,4+\t*\n"
+            "P\tOther#1#chr1\t1+,3+,4+\t*\n")
+        cfg = self.config(self.gfa_args(graph) + ["--reference", str(reference)])
+        dest = self.root / "reference.gfa"
+        p.external_reference_gfa(cfg, dest, reference)
+        result = p.capture(["vg", "deconstruct", "-C", "-P", p.EXTERNAL_REF_PREFIX,
+                            "-t", "1", dest])
+        self.assertIn("##contig=<ID=chr1,length=6>", result)
+        records = [line.split("\t") for line in result.splitlines() if line and not line.startswith("#")]
+        self.assertTrue(records, "Expected a SNP bubble in the deconstructed VCF")
+        self.assertTrue(all(record[0] == "chr1" for record in records))
+        header = next(line for line in result.splitlines() if line.startswith("#CHROM"))
+        self.assertTrue({"Ref", "Other"}.issubset(header.split("\t")[9:]))
 
 
 if __name__ == "__main__":

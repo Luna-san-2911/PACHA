@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PACHA: pangenome-aware diploid haplotype consensus from paired-end reads."""
+"""PACHA: pangenome-aware diploid haplotype consensus from short reads."""
 import argparse
 import contextlib
 import fcntl
@@ -16,11 +16,17 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
+PANGENIE_VERSION = "4.2.1"
+VCFMERGING = Path(__file__).resolve().parent / "vcfmerging"
+GRAPH_BUILD_OPTIONS = ("segment_length", "mapping_identity", "poa_preset", "min_match", "poa_length", "poa_padding")
+GRAPH_SAMPLE_OPTIONS = ("min_aln_identity", "min_mapq", "min_qual", "min_gq", "min_depth")
+VCF_BUILD_OPTIONS = ("asm_preset", "kmer_size")
 TOOLS = ("pggb", "odgi", "vg", "samtools", "bcftools", "bgzip", "whatshap")
 FASTA = re.compile(r"\.(?:fa|fasta|fna)(?:\.gz)?$", re.I)
 SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 STAGES = ("prepare", "graph", "index", "align", "call", "phase", "consensus", "finish")
+SHARED_STAGES = {"prepare", "graph", "index", "vcf_build", "pangenie_index"}
 
 
 def require(condition, message):
@@ -121,10 +127,11 @@ def discover_genomes(directory, reference):
         if key == ref_key:
             ref_index = len(records)
             record = dict(ref_record)
+        record["filename"] = path.name
         records.append(record)
     if ref_index is None:
         ref_index = len(records)
-        records.append(ref_record)
+        records.append({**ref_record, "filename": Path(reference).name})
     require(len(records) >= 2, "Graph mode requires the reference and at least one additional haplotype FASTA")
     chromosomes = headers(ref_record["path"])
     # Each source FASTA is validated when it is prepared.
@@ -138,15 +145,18 @@ def parser():
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--version", action="version", version=f"PACHA {VERSION}")
     inputs = p.add_argument_group("Inputs")
+    inputs.add_argument("--mode", choices=("graph", "vcf-graph"), default="graph", help="Scientific method")
     inputs.add_argument("--sample", required=True, help="Sample ID (one diploid individual)")
-    inputs.add_argument("-1", "--r1", type=Path, required=True, help="Forward paired-end FASTQ")
-    inputs.add_argument("-2", "--r2", type=Path, required=True, help="Reverse paired-end FASTQ")
+    # Numeric short options confuse argparse when parsing negative numbers.
+    inputs.add_argument("--r1", type=Path, required=True, help="Forward paired-end FASTQ")
+    inputs.add_argument("--r2", type=Path, help="Reverse FASTQ (required for graph; not accepted in vcf-graph)")
     source = inputs.add_mutually_exclusive_group(required=True)
     source.add_argument("-g", "--genomes", type=Path, help="Directory of chromosome-level haplotype FASTAs")
-    source.add_argument("--gfa", type=Path, help="Existing whole-genome GFA or GFA.gz; skip PGGB")
+    source.add_argument("--gfa", type=Path, help="Existing whole-genome GFA or GFA.gz (graph mode)")
+    source.add_argument("--vcf", type=Path, help="Existing PanGenie-ready bubble VCF or VCF.gz (vcf-graph mode)")
     inputs.add_argument("-ref", "--reference", type=Path, required=True,
                         help="Reference FASTA matching the graph paths")
-    inputs.add_argument("-o", "--output", type=Path, required=True, help="Sample-specific output directory")
+    inputs.add_argument("-o", "--output", type=Path, required=True, help="Population project directory")
     p.add_argument("-t", "--threads", type=positive, default=min(16, available_cpus()),
                    help="CPUs for multithreaded tools")
     build = p.add_argument_group("PGGB graph construction (only with --genomes)")
@@ -164,7 +174,39 @@ def parser():
     filtering.add_argument("--min-qual", type=float, default=20, help="Minimum variant QUAL")
     filtering.add_argument("--min-gq", type=int, default=20, help="Minimum genotype quality")
     filtering.add_argument("--min-depth", type=int, default=5, help="Minimum genotype read depth")
+    vcf = p.add_argument_group("VCF-graph construction (PanGenie)")
+    vcf.add_argument("--asm-preset", choices=("asm5", "asm10", "asm20"), default="asm20", help="Assembly alignment preset")
+    vcf.add_argument("--kmer-size", type=positive, default=31, help="PanGenie k-mer length")
     return p
+
+
+def panel_pairs(genomes, ref_index):
+    """Pair explicitly named diploid haplotype assemblies; no invented pairing.
+
+    The standalone reference may be unpaired. A reference belonging to a
+    named source individual is retained as one of that individual's haplotypes.
+    """
+    groups = {}
+    for i, record in enumerate(genomes):
+        stem = FASTA.sub("", record.get("filename", Path(record["path"]).name))
+        m = re.fullmatch(r"(.+?)[_.-]hap([12])(?:[_.-](.+))?", stem, re.I)
+        if m is None:
+            require(i == ref_index, f"Name source assemblies SAMPLE_hap1.fa and SAMPLE_hap2.fa: {stem}")
+            continue
+        name = m.group(1) + ("." + m.group(3) if m.group(3) else "")
+        hap = int(m.group(2))
+        require(SAFE.fullmatch(name), f"Invalid source individual: {name}")
+        group = groups.setdefault(name, {})
+        require(hap not in group, f"Duplicate source haplotype: {name} hap{hap}")
+        group[hap] = i
+    pairs = {}
+    for name, group in sorted(groups.items()):
+        if len(group) == 1 and next(iter(group.values())) == ref_index:
+            continue
+        require(set(group) == {1, 2}, f"Missing source haplotype for {name}; provide hap1 and hap2")
+        pairs[name] = [group[1], group[2]]
+    require(pairs, "VCF construction needs at least one complete source diploid assembly pair")
+    return pairs
 
 
 def configuration(args):
@@ -174,33 +216,78 @@ def configuration(args):
             "Invalid PGGB POA length or padding")
     require(all(x >= 0 for x in (args.min_mapq, args.min_qual, args.min_gq, args.min_depth)),
             "Filtering thresholds cannot be negative")
-    out = args.output.expanduser().resolve()
-    sample = paired_sample(args.sample, args.r1, args.r2)
-    gfa = None
-    if args.gfa is not None:
-        gfa = fingerprint(args.gfa.expanduser())
-        require(re.search(r"\.gfa(?:\.gz)?$", gfa["path"], re.I), "--gfa must be a GFA or GFA.gz file")
+    require(SAFE.fullmatch(args.sample) and args.sample.lower() != "pangenome", "Invalid sample ID (pangenome is reserved)")
+    project = args.output.expanduser().resolve()
+    mode = args.mode
+    out = project / mode / args.sample
+    shared = project / mode / "pangenome"
+    if mode == "graph":
+        require(args.r2 is not None, "Graph mode requires --r2")
+        require(args.vcf is None, "--vcf requires --mode vcf-graph")
+        sample = paired_sample(args.sample, args.r1, args.r2)
+    else:
+        require(args.r2 is None, "VCF-graph mode uses only --r1; omit --r2")
+        require(args.gfa is None, "--gfa requires --mode graph")
+        sample = {"name": args.sample, "r1": fingerprint(args.r1.expanduser())}
+    gfa = vcf = None
+    pairs = {}
+    if args.gfa is not None or args.vcf is not None:
+        source = fingerprint((args.gfa or args.vcf).expanduser())
+        if args.gfa is not None:
+            require(re.search(r"\.gfa(?:\.gz)?$", source["path"], re.I), "--gfa must be a GFA or GFA.gz file")
+            gfa = source
+        else:
+            require(re.search(r"\.vcf(?:\.gz)?$", source["path"], re.I), "--vcf must be a VCF or VCF.gz file")
+            vcf = source
         reference = fingerprint(args.reference.expanduser())
         require(FASTA.search(reference["path"]), "Reference must be a FASTA (.fa/.fasta/.fna, optionally .gz)")
         genomes, ref, chromosomes = [{**reference, "id": "G0001"}], 0, headers(reference["path"])
     else:
         g = args.genomes.expanduser().resolve(strict=True)
         require(g.is_dir(), "-g must be a directory")
-        require(not out.is_relative_to(g), "Output must be outside the genome directory")
+        require(not (project / mode).is_relative_to(g), "Managed mode directory must be outside the genome directory")
         genomes, ref, chromosomes = discover_genomes(g, args.reference)
-    input_files = [Path(sample[m]["path"]) for m in ("r1", "r2")]
+        if mode == "vcf-graph":
+            pairs = panel_pairs(genomes, ref)
+    input_files = [Path(sample[k]["path"]) for k in ("r1", "r2") if k in sample]
     input_files.extend(Path(rec["path"]) for rec in genomes)
-    if gfa:
-        input_files.append(Path(gfa["path"]))
-    require(not any(p.is_relative_to(out) for p in input_files),
-            "Output directory must not contain any input FASTA, FASTQ or GFA files")
-    options = {k: getattr(args, k) for k in ("segment_length", "mapping_identity", "poa_preset",
-        "min_match", "poa_length", "poa_padding", "min_aln_identity", "min_mapq",
-        "min_qual", "min_gq", "min_depth")}
-    return {"version": VERSION, "code_sha256": sha(__file__),
-            "output": str(out), "genomes": genomes, "reference_index": ref,
-            "chromosomes": chromosomes, "sample": sample, "gfa": gfa,
-            "options": options}
+    if gfa or vcf:
+        input_files.append(Path((gfa or vcf)["path"]))
+    require(not any(p.is_relative_to(project / mode) for p in input_files),
+            "Input files must be outside the managed mode directory")
+    options = {k: getattr(args, k) for k in (GRAPH_BUILD_OPTIONS + GRAPH_SAMPLE_OPTIONS
+        if mode == "graph" else VCF_BUILD_OPTIONS)}
+    return {"version": VERSION, "code_sha256": sha(__file__), "mode": mode,
+            "output": str(out), "shared_output": str(shared), "genomes": genomes,
+            "reference_index": ref, "chromosomes": chromosomes, "sample": sample,
+            "gfa": gfa, "vcf": vcf, "pairs": pairs, "options": options}
+
+
+def workflow_digest():
+    """Track the bundled VCF-merging implementation in the shared manifest."""
+    paths = sorted(p for p in VCFMERGING.rglob("*") if p.is_file() and p.suffix in (".py", ".smk"))
+    require(paths and (VCFMERGING / "workflow.smk").is_file(), "Bundled VCF-merging workflow is missing")
+    return {str(p.relative_to(VCFMERGING)): sha(p) for p in paths}
+
+
+def shared_config(cfg):
+    result = {key: cfg[key] for key in ("version", "code_sha256", "mode", "shared_output",
+                                       "genomes", "reference_index", "chromosomes", "gfa", "vcf", "pairs")}
+    keys = GRAPH_BUILD_OPTIONS if cfg["mode"] == "graph" and not cfg["gfa"] else (
+        () if cfg["mode"] == "graph" else (("kmer_size",) if cfg["vcf"] else VCF_BUILD_OPTIONS))
+    result["options"] = {k: cfg["options"][k] for k in keys}
+    if cfg["mode"] == "vcf-graph":
+        result["pangenie_version"] = PANGENIE_VERSION
+        if not cfg["vcf"]:
+            result["vcfmerging"] = workflow_digest()
+    return result
+
+
+def sample_config(cfg, shared):
+    return {"version": VERSION, "shared_manifest_sha256": hashlib.sha256(
+                json.dumps(shared, sort_keys=True).encode()).hexdigest(),
+            "sample": cfg["sample"], "options": {k: cfg["options"][k] for k in GRAPH_SAMPLE_OPTIONS
+                if k in cfg["options"]}}
 
 
 def available_cpus():
@@ -210,25 +297,43 @@ def available_cpus():
         return os.cpu_count() or 1
 
 
-def tasks(cfg):
-    """Run one stage at a time; use all requested threads in each tool."""
+def shared_tasks(cfg):
     for index in range(len(cfg["genomes"])):
         yield "prepare", index
-    if not cfg["gfa"]:
-        for index in range(len(cfg["chromosomes"])):
-            yield "graph", index
-    for stage in STAGES[2:]:
+    if cfg["mode"] == "graph":
+        if not cfg["gfa"]:
+            for index in range(len(cfg["chromosomes"])):
+                yield "graph", index
+        yield "index", 0
+    else:
+        if not cfg["vcf"]:
+            yield "vcf_build", 0
+        yield "pangenie_index", 0
+
+
+def sample_tasks(cfg):
+    stages = STAGES[3:] if cfg["mode"] == "graph" else ("pangenie", "consensus", "finish")
+    for stage in stages:
         yield stage, 0
 
 
+def tasks(cfg):
+    yield from shared_tasks(cfg)
+    yield from sample_tasks(cfg)
+
+
 def stage_dir(cfg, stage, index=0):
-    root = Path(cfg["output"])
+    root = Path(cfg["shared_output"] if stage in SHARED_STAGES else cfg["output"])
     if stage == "prepare":
         return root / "00_inputs" / cfg["genomes"][index]["id"]
     if stage == "graph":
         return root / "01_graph" / cfg["chromosomes"][index]
-    if stage == "index":
+    if stage in ("index", "pangenie_index"):
         return root / "02_index"
+    if stage == "vcf_build":
+        return root / "01_vcf"
+    if stage == "pangenie":
+        return root / "03_pangenie"
     if stage == "finish":
         return root / "results"
     return root / {"align": "03_alignment", "call": "04_variants", "phase": "05_phasing",
@@ -403,16 +508,19 @@ def built_reference_gfa(cfg, work, threads):
                     require(fields[1] not in found, f"Duplicate graph path {fields[1]}")
                     found.add(fields[1])
                 if fields[1].startswith(ref_id + "#1#"):
-                    fields[1] = "REF#1#" + fields[1].split("#", 2)[2]
+                    fields[1] = EXTERNAL_REF_PREFIX + fields[1].split("#", 2)[2]
                     copied.add(fields[1])
                     out.write("\t".join(fields) + "\n")
     require(found == expected, f"Missing input graph paths: {sorted(expected-found)}")
-    require(copied == {"REF#1#" + c for c in cfg["chromosomes"]}, "Missing reference graph paths")
+    require(copied == {EXTERNAL_REF_PREFIX + c for c in cfg["chromosomes"]}, "Missing reference graph paths")
     return ["merged.og", "merged.gfa", "reference.gfa"]
 
 
-EXTERNAL_REF_PREFIX = "PACHA_REF#1#"
-CANDIDATE_PREFIX = "PACHA_CANDIDATE#1#"
+# VG 1.63.1 interprets sample#haplotype#contig P-lines as haplotypes
+# unless the sample is declared in an RS header, adding a phase-block suffix.
+# Use unambiguous sample#contig reference names and generic candidate names.
+EXTERNAL_REF_PREFIX = "PACHA_REF#"
+CANDIDATE_PREFIX = "PACHA_CANDIDATE_"
 
 
 def sequence_digests(stream):
@@ -440,8 +548,8 @@ def fasta_digests(path):
         return sequence_digests(stream)
 
 
-def graph_path_digests(graph):
-    cmd = ["vg", "paths", "-x", str(graph), "-F", "-Q", CANDIDATE_PREFIX]
+def graph_path_digests(graph, prefix=CANDIDATE_PREFIX):
+    cmd = ["vg", "paths", "-x", str(graph), "-F", "-Q", prefix]
     print("+", shlex.join(cmd), flush=True)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
         try:
@@ -573,7 +681,7 @@ def index_graph(cfg, work, index, threads):
         graph_files = ["reference.gfa", "reference_paths.json"]
     else:
         graph_files = built_reference_gfa(cfg, work, threads)
-        prefix = "REF#1#"
+        prefix = EXTERNAL_REF_PREFIX
     run(["vg", "deconstruct", "-C", "-P", prefix, "-t", threads, work / "reference.gfa"],
         stdout=work / "deconstructed.vcf")
     vcf = work / "pangenome.vcf.gz"
@@ -664,6 +772,231 @@ def phase(cfg, work, index, threads):
     return ["sorted.bam", "sorted.bam.bai", "phased.vcf.gz", "phased.vcf.gz.tbi", "phase_stats.tsv"]
 
 
+def build_vcf(cfg, work, index, threads):
+    """Execute the bundled upstream assembly-to-bubble-VCF workflow."""
+    prep = reference_inputs(cfg)
+    (work / "reference.fa").symlink_to(prep / "reference.fa")
+    (work / "reference.fa.fai").symlink_to(prep / "reference.fa.fai")
+    (work / "assemblies").mkdir()
+    assemblies = {}
+    for number, (name, pair) in enumerate(cfg["pairs"].items(), 1):
+        # Stable simple aliases keep shell paths and upstream sample parsing safe.
+        sample_id = f"P{number:04d}"
+        paths = []
+        for hap, i in enumerate(pair, 1):
+            filename = f"assemblies/{sample_id}_hap{hap}.fa"
+            (work / filename).symlink_to(completed(cfg, "prepare", i) / "genome.fa")
+            paths.append(filename)
+        assemblies[sample_id] = paths
+    atomic_json(work / "source_samples.json", {f"P{i:04d}": name for i, name in enumerate(cfg["pairs"], 1)})
+    (work / "scripts").symlink_to(VCFMERGING / "scripts", target_is_directory=True)
+    atomic_json(work / "config.json", {"reference": {"filename": "reference.fa", "haploid_chromosomes": []},
+        "assemblies": assemblies, "scripts": "scripts", "outdir": "vcfmerging/",
+        "asm_preset": cfg["options"]["asm_preset"]})
+    target = "vcfmerging/multisample-vcfs/graph-filtered.vcf"
+    run(["snakemake", target, "--snakefile", VCFMERGING / "workflow.smk", "--cores", threads], cwd=work)
+    require((work / target).is_file() and (work / target).stat().st_size > 0,
+            "VCF-merging did not produce graph-filtered.vcf")
+    # Retain the original workflow products and config for provenance; publish the graph VCF.
+    os.link(work / target, work / "graph-filtered.vcf")
+    return ["graph-filtered.vcf", "source_samples.json", "config.json"]
+
+
+def vcf_with_contigs(source, destination, lengths):
+    """PanGenie VCFs can lack contig headers. Add missing declarations only."""
+    declared = set()
+    header = False
+    with open_text(source) as inp, open(destination, "w") as out:
+        for line in inp:
+            if line.startswith("##contig=<"):
+                match = re.match(r"##contig=<ID=([^,>]+)", line)
+                if match:
+                    name = match.group(1)
+                    require(name in lengths and name not in declared, f"Unexpected or duplicate VCF contig: {name}")
+                    size = re.search(r"(?:,length=)(\d+)", line)
+                    require(size is None or int(size[1]) == lengths[name], f"VCF/reference contig length mismatch: {name}")
+                    declared.add(name)
+            if line.startswith("#CHROM\t"):
+                require(not header, "Duplicate VCF column header")
+                for name, length in lengths.items():
+                    if name not in declared:
+                        out.write(f"##contig=<ID={name},length={length}>\n")
+                header = True
+            elif not line.startswith("#"):
+                require(header, "VCF records before column header")
+            out.write(line if line.endswith("\n") else line + "\n")
+    require(header, "Missing VCF column header")
+
+
+def validate_bubbles(path, lengths, sample=None, kmer_size=None):
+    """Validate sequence-resolved, ordered, nonoverlapping diploid bubbles.
+
+    Missing alleles are permitted; no quality threshold or decomposition.
+    With a target sample, count the original Viterbi calls for reporting.
+    """
+    names = None
+    last_end = {}
+    last_chrom = None
+    phase_sets = {}
+    eligible = set()
+    counts = {"records": 0, "phased_heterozygous": 0, "homozygous": 0,
+              "unphased_heterozygous": 0, "missing_or_nondiploid": 0,
+              "called_alleles": 0}
+    with open_text(path) as stream:
+        for line in stream:
+            if line.startswith("#CHROM\t"):
+                names = line.rstrip("\r\n").split("\t")[9:]
+                require(names and len(set(names)) == len(names), "VCF needs unique panel sample columns")
+                if sample is not None:
+                    require(names == [sample], f"Unexpected PanGenie sample: {names}; expected {sample}")
+                continue
+            if line.startswith("#"):
+                continue
+            f = line.rstrip("\r\n").split("\t")
+            require(names is not None and len(f) == 9 + len(names), "Malformed VCF record")
+            chrom, pos = f[0], int(f[1])
+            end = pos + len(f[3]) - 1
+            require(chrom in lengths and 1 <= pos <= end <= lengths[chrom], f"VCF coordinates outside reference: {chrom}:{pos}")
+            require(chrom == last_chrom or chrom not in last_end, f"VCF chromosome records are not contiguous: {chrom}")
+            require(pos > last_end.get(chrom, 0), f"Overlapping or unsorted bubble at {chrom}:{pos}")
+            last_end[chrom], last_chrom = end, chrom
+            alleles = [f[3], *f[4].split(",")]
+            require(all(re.fullmatch(r"[ACGTNacgtn]+", a) for a in alleles),
+                    f"VCF must be sequence-resolved (no symbolic alleles): {chrom}:{pos}")
+            fmt = f[8].split(":")
+            require("GT" in fmt, f"Missing GT at {chrom}:{pos}")
+            for i, raw in enumerate(f[9:]):
+                values = dict(zip(fmt, raw.split(":")))
+                gt = values.get("GT", ".")
+                match = re.fullmatch(r"(\d+|\.)([|/])(\d+|\.)", gt)
+                require(match is not None, f"VCF needs diploid GT: {chrom}:{pos} {gt}")
+                a, sep, b = match.groups()
+                require(sep == "|" or (sample is not None and a == b),
+                        f"Unphased genotype at {chrom}:{pos}: {gt}")
+                require(all(x == "." or int(x) < len(alleles) for x in (a, b)),
+                        f"GT allele index outside VCF alleles: {chrom}:{pos}")
+                if sample is None and a != b and "." not in (a, b):
+                    ps = values.get("PS", ".")
+                    key = (chrom, i)
+                    require(phase_sets.setdefault(key, ps) == ps,
+                            f"Panel contains multiple phase blocks: {chrom}, {names[i]}")
+                if sample is not None:
+                    counts["called_alleles"] += int(a != ".") + int(b != ".")
+                    if "." in (a, b):
+                        counts["missing_or_nondiploid"] += 1
+                    elif a == b:
+                        counts["homozygous"] += 1
+                    else:
+                        counts["phased_heterozygous"] += 1
+            counts["records"] += 1
+            if kmer_size is not None:
+                # PanGenie v4.2.1 natively skips undefined ALT nucleotides and
+                # variants within two k-mer lengths of chromosome ends.
+                # Track expected index files without filtering the panel VCF.
+                if pos - 1 >= 2 * kmer_size and end + 2 * kmer_size <= lengths[chrom] and all(
+                        re.fullmatch(r"[ACGTacgt]+", a) for a in alleles[1:]):
+                    eligible.add(chrom)
+                    counts["indexable_records"] = counts.get("indexable_records", 0) + 1
+    require(names is not None and counts["records"] > 0, f"No variant records: {path}")
+    if kmer_size is not None:
+        require(eligible, "No panel variants are indexable by PanGenie (check chromosome ends and ALT alleles)")
+        return counts, sorted(eligible)
+    return counts, list(last_end)
+
+
+def panel_gt_only(source, destination):
+    """The v4.2.1 parser reads whole sample fields as GT, not FORMAT values.
+
+    Preserve all alleles and phased GTs; remove other sample FORMAT values only
+    after validating phase sets and genotypes in the original VCF.
+    """
+    with open_text(source) as inp, open(destination, "w") as out:
+        for line in inp:
+            if line.startswith("#"):
+                out.write(line)
+                continue
+            fields = line.rstrip("\r\n").split("\t")
+            gt_index = fields[8].split(":").index("GT")
+            fields[8] = "GT"
+            fields[9:] = [value.split(":")[gt_index] for value in fields[9:]]
+            out.write("\t".join(fields) + "\n")
+
+
+def pangenie_version():
+    # Both binaries print their version before argument parsing.
+    for program in ("PanGenie", "PanGenie-index"):
+        result = subprocess.run([program, "-h"], capture_output=True, text=True)
+        require(re.search(r"\bversion:\s*v?4\.2\.1\b", result.stdout + result.stderr, re.I),
+                f"{program} must be v{PANGENIE_VERSION} for Viterbi phasing and compatible indexes")
+
+
+def index_pangenie(cfg, work, index, threads):
+    reference = reference_inputs(cfg) / "reference.fa"
+    lengths = check_fai(reference, cfg["chromosomes"])
+    if cfg["vcf"]:
+        check_fingerprint(cfg["vcf"])
+        source = cfg["vcf"]["path"]
+    else:
+        source = completed(cfg, "vcf_build") / "graph-filtered.vcf"
+    original = work / "input.vcf"
+    panel = work / "graph-filtered.vcf"
+    vcf_with_contigs(source, original, lengths)
+    counts, chromosomes = validate_bubbles(original, lengths, kmer_size=cfg["options"]["kmer_size"])
+    panel_gt_only(original, panel)
+    original.unlink()
+    atomic_json(work / "panel_summary.json", {"records": counts["records"],
+        "indexable_records": counts["indexable_records"], "indexable_chromosomes": chromosomes})
+    run(["bcftools", "norm", "-f", reference, "-c", "e", "-Ov", panel], stdout=os.devnull)
+    if cfg["vcf"]:
+        check_fingerprint(cfg["vcf"])
+    prefix = work / "pangenome"
+    run(["PanGenie-index", "-r", reference, "-v", panel, "-k", cfg["options"]["kmer_size"],
+         "-t", threads, "-o", prefix], cwd=work)
+    # v4.2.1 consumes the archive, path FASTA, and per-chromosome graph/k-mer files.
+    files = ["graph-filtered.vcf", "panel_summary.json", "pangenome_path_segments.fasta", "pangenome_UniqueKmersMap.cereal"]
+    for chrom in chromosomes:
+        files += [f"pangenome_{chrom}_Graph.cereal", f"pangenome_{chrom}_kmers.tsv.gz"]
+    return files
+
+
+def pangenie(cfg, work, index, threads):
+    shared = completed(cfg, "pangenie_index")
+    record = cfg["sample"]["r1"]
+    check_fingerprint(record)
+    reads = Path(record["path"])
+    temporary = None
+    try:
+        if str(reads).lower().endswith(".gz"):
+            temporary = work / "reads.fastq"
+            with gzip.open(reads, "rb") as inp, open(temporary, "wb") as out:
+                shutil.copyfileobj(inp, out, 1024 * 1024)
+            reads = temporary
+        name = cfg["sample"]["name"]
+        # Only R1, native Viterbi phasing, default imputation; no -g or -u.
+        run(["PanGenie", "-f", shared / "pangenome", "-i", reads, "-s", name,
+             "-j", threads, "-t", threads, "-p", "-o", work / name], cwd=work)
+        check_fingerprint(record)
+        raw = work / f"{name}_phasing.vcf"
+        reference = reference_inputs(cfg) / "reference.fa"
+        lengths = check_fai(reference, cfg["chromosomes"])
+        prepared = work / "phased.vcf"
+        vcf_with_contigs(raw, prepared, lengths)
+        # PanGenie may order chromosomes differently than the FASTA.
+        # Validate original calls before sorting; never change allele indices.
+        counts, _ = validate_bubbles(prepared, lengths, name)
+        require(counts["called_alleles"] > 0, "PanGenie produced no called alleles")
+        phased = work / "phased.vcf.gz"
+        run(["bcftools", "sort", "-T", work / "sort", "-Oz", "-o", phased, prepared])
+        run(["bcftools", "index", "-t", phased])
+        vcf_check(phased, reference, cfg["chromosomes"], name)
+        atomic_json(work / "phasing_summary.json", counts)
+        prepared.unlink()
+        return [raw.name, phased.name, phased.name + ".tbi", "phasing_summary.json"]
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def select_consensus_variants(source, destination):
     counts = {"records": 0, "phased_heterozygous": 0, "homozygous": 0,
               "unphased_heterozygous": 0, "missing_or_nondiploid": 0}
@@ -701,22 +1034,30 @@ def select_consensus_variants(source, destination):
 
 def consensus(cfg, work, index, threads):
     prep = reference_inputs(cfg)
-    ph = completed(cfg, "phase", index)
     sample = cfg["sample"]["name"]
-    counts = select_consensus_variants(ph / "phased.vcf.gz", work / "consensus.vcf")
-    selected = counts["phased_heterozygous"] + counts["homozygous"]
-    require(selected > 0, f"No confidently assignable genotypes for {sample}; refusing reference-only consensus")
-    run(["bgzip", "-f", work / "consensus.vcf"])
-    vcf = work / "consensus.vcf.gz"
-    run(["bcftools", "index", "-t", vcf])
-    files = ["consensus.vcf.gz", "consensus.vcf.gz.tbi", "summary.json"]
+    if cfg["mode"] == "vcf-graph":
+        ph = completed(cfg, "pangenie")
+        vcf = ph / "phased.vcf.gz"
+        counts = load(ph / "phasing_summary.json")
+        selected_fraction = counts["called_alleles"] / (2 * counts["records"])
+        warning = "Reference-filled consensus; Viterbi phase is panel-inferred, not read-backed."
+        files = ["summary.json"]
+    else:
+        ph = completed(cfg, "phase", index)
+        counts = select_consensus_variants(ph / "phased.vcf.gz", work / "consensus.vcf")
+        selected = counts["phased_heterozygous"] + counts["homozygous"]
+        require(selected > 0, f"No confidently assignable genotypes for {sample}; refusing reference-only consensus")
+        run(["bgzip", "-f", work / "consensus.vcf"])
+        vcf = work / "consensus.vcf.gz"
+        run(["bcftools", "index", "-t", vcf])
+        files = ["consensus.vcf.gz", "consensus.vcf.gz.tbi", "summary.json"]
+        selected_fraction = selected / counts["records"]
+        warning = "Reference-filled sequences; local phase blocks are not chromosome-wide haplotypes."
     for hap in (1, 2):
         fasta = work / f"{sample}_hap{hap}.fa"
         log = work / f"hap{hap}.consensus.log"
         run(["bcftools", "consensus", "-s", sample, "-H", hap, "-f", prep / "reference.fa", vcf],
             stdout=fasta, stderr=log)
-        # bcftools can silently skip incompatible/overlapping alleles; do not
-        # report such a haplotype as complete.
         warnings = log.read_text(errors="replace")
         require(not re.search(r"overlap|skipp(?:ing|ed)|conflict|cannot apply", warnings, re.I),
                 f"Consensus encountered overlapping/skipped alleles: {log}")
@@ -726,8 +1067,7 @@ def consensus(cfg, work, index, threads):
         check_fai(gz, cfg["chromosomes"])
         files += [gz.name, gz.name + ".fai", gz.name + ".gzi", log.name]
     atomic_json(work / "summary.json", {"sample": sample, **counts,
-        "selected_fraction": selected / counts["records"],
-        "warning": "Reference-filled sequences; local phase blocks are not chromosome-wide haplotypes."})
+        "selected_fraction": selected_fraction, "warning": warning})
     return files
 
 
@@ -744,11 +1084,12 @@ def finish(cfg, work, index, threads):
             name = f"{cfg['sample']['name']}_hap{hap}.fa.gz{suffix}"
             os.link(source / name, work / name)
             files.append(name)
-    (work / "_SUCCESS").write_text("Sample consensus completed. See summary.tsv and 05_phasing phase-block statistics.\n")
+    (work / "_SUCCESS").write_text("Sample consensus completed. See summary.tsv and inference intermediates.\n")
     return files
 
 
 WORKERS = dict(zip(STAGES, (prepare, graph, index_graph, align, call, phase, consensus, finish)))
+WORKERS.update(vcf_build=build_vcf, pangenie_index=index_pangenie, pangenie=pangenie)
 
 
 def execute_task(cfg, stage, index, threads):
@@ -775,33 +1116,55 @@ def execute_task(cfg, stage, index, threads):
         raise
 
 
+@contextlib.contextmanager
+def manifest_lock(root, expected, blocking=True):
+    """Publish one immutable manifest; serialize builders for each mode."""
+    root.mkdir(parents=True, exist_ok=True)
+    state = root / ".pacha"
+    state.mkdir(exist_ok=True)
+    with open(state / "launch.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        manifest = state / "manifest.json"
+        if manifest.exists():
+            require(load(manifest) == expected,
+                    f"Incompatible inputs, scientific settings, or PACHA version at {root}; use a new project or sample directory")
+        else:
+            require(all(p == state for p in root.iterdir()) and
+                    all(p.name == "launch.lock" for p in state.iterdir()),
+                    f"Output is nonempty and does not contain a PACHA manifest: {root}")
+            atomic_json(manifest, expected)
+        yield
+
+
+def required_tools(cfg):
+    if cfg["mode"] == "graph":
+        return tuple(t for t in TOOLS if not cfg["gfa"] or t not in ("pggb", "odgi"))
+    tools = ("PanGenie", "PanGenie-index", "samtools", "bcftools", "bgzip")
+    if not cfg["vcf"]:
+        tools += ("snakemake", "minimap2", "paftools.js", "bedtools", "tabix")
+    return tools
+
+
 def launch(args):
     cfg = configuration(args)
     require(args.threads <= available_cpus(), "Requested threads exceed available CPUs")
-    needed = [t for t in TOOLS if not cfg["gfa"] or t not in ("pggb", "odgi")]
-    missing = [t for t in needed if shutil.which(t) is None]
+    missing = [t for t in required_tools(cfg) if shutil.which(t) is None]
     require(not missing, "Missing tools (activate the PACHA environment): " + ", ".join(missing))
-    out = Path(cfg["output"])
-    out.mkdir(parents=True, exist_ok=True)
-    state = out / ".pacha"
-    state.mkdir(exist_ok=True)
-    with open(state / "launch.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        manifest = state / "manifest.json"
-        if manifest.exists():
-            require(load(manifest) == cfg, "Inputs, scientific settings, or PACHA version changed; use a new output directory")
-        else:
-            require(all(p == state for p in out.iterdir()) and
-                    all(p.name == "launch.lock" for p in state.iterdir()),
-                    "Output is nonempty and does not contain a PACHA manifest")
-            atomic_json(manifest, cfg)
-        print(f"PACHA {VERSION} | {cfg['sample']['name']} | {args.threads} threads", flush=True)
-        print("Graph:", cfg["gfa"]["path"] if cfg["gfa"] else f"build from {len(cfg['genomes'])} haplotype FASTAs", flush=True)
-        for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-            os.environ[key] = str(args.threads)
-        for stage, index in tasks(cfg):
+    if cfg["mode"] == "vcf-graph":
+        pangenie_version()
+    shared = shared_config(cfg)
+    print(f"PACHA {VERSION} | {cfg['mode']} | {cfg['sample']['name']} | {args.threads} threads", flush=True)
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[key] = str(args.threads)
+    # First sample constructs the immutable shared data. Other samples block
+    # here until the builder publishes complete stages, then reuse the index.
+    with manifest_lock(Path(cfg["shared_output"]), shared):
+        for stage, index in shared_tasks(cfg):
             execute_task(cfg, stage, index, args.threads)
-        print("PACHA complete:", out / "results", flush=True)
+    with manifest_lock(Path(cfg["output"]), sample_config(cfg, shared), blocking=False):
+        for stage, index in sample_tasks(cfg):
+            execute_task(cfg, stage, index, args.threads)
+    print("PACHA complete:", Path(cfg["output"]) / "results", flush=True)
 
 
 def main(argv=None):

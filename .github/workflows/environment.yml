@@ -1,0 +1,40 @@
+name: PACHA Conda installation
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - environment.yml
+      - PACHA
+      - tests/test_pacha.py
+      - 'vcfmerging/**'
+      - tests/smoke_environment.py
+      - .github/workflows/environment.yml
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-file: environment.yml
+          init-shell: bash
+          cache-environment: true
+          cache-downloads: false
+          condarc: |
+            channels:
+              - conda-forge
+              - bioconda
+            channel_priority: strict
+      - name: Verify installed software and workflow dependencies
+        shell: micromamba-shell {0}
+        run: python tests/smoke_environment.py
+      - name: Run regression tests with actual bioinformatics tools
+        shell: micromamba-shell {0}
+        run: python -m unittest discover -s tests -v
