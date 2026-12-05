@@ -2,9 +2,9 @@
 
 **Pangenome-Aware Chromosome-level Haplotype Assembler**
 
-![Version](https://img.shields.io/badge/version-0.4.0-2563eb) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Ploidy](https://img.shields.io/badge/target-diploid-16803c)
+![Version](https://img.shields.io/badge/version-0.5.0-2563eb) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Ploidy](https://img.shields.io/badge/target-diploid-16803c)
 
-PACHA infers two reference-guided, chromosome-length haplotype consensus sequences from paired-end short reads and a pangenome. Build a graph from phased assemblies or supply an existing GFA to avoid rebuilding it.
+PACHA infers two reference-guided, chromosome-length haplotype consensus sequences from paired-end short reads and a pangenome. Build a pangenome from phased assemblies or supply an existing GFA. Each invocation processes one diploid individual.
 
 ## Installation
 
@@ -17,11 +17,11 @@ export PATH="$PWD:$PATH"
 PACHA --help
 ```
 
-Add the absolute repository path to your shell startup file to make PACHA permanently available on PATH. The environment includes PGGB, ODGI, VG, SAMtools, BCFtools, HTSlib and WhatsHap.
+Add the absolute repository path to your shell startup file for permanent access. The environment includes PGGB, ODGI, VG, SAMtools, BCFtools, HTSlib and WhatsHap.
 
-## Quick start
+## Usage
 
-**1. Build a pangenome from assemblies**
+**Build a pangenome from assemblies**
 
 ```bash
 PACHA --sample Sample01 \
@@ -33,7 +33,7 @@ PACHA --sample Sample01 \
   --output results/Sample01
 ```
 
-**2. Use an existing pangenome**
+**Reuse an existing pangenome**
 
 ```bash
 PACHA --sample Sample01 \
@@ -45,7 +45,7 @@ PACHA --sample Sample01 \
   --output results/Sample01
 ```
 
-If reference paths are named `Ref#1#chr1`, `Ref#1#chr2`, etc., add `--reference-prefix 'Ref#1#'`. Otherwise PACHA expects paths named exactly like the FASTA chromosomes. Each invocation processes exactly one individual; use a distinct output directory for each sample. Add `--dry-run` to preview the execution plan.
+PACHA runs stages sequentially, using the requested threads where supported. Use a different output directory for each sample.
 
 ## Workflow
 
@@ -53,12 +53,12 @@ If reference paths are named `Ref#1#chr1`, `Ref#1#chr2`, etc., add `--reference-
 flowchart TD
     A[Haplotype FASTAs] --> B[PGGB per chromosome]
     B --> C[ODGI graph merge]
-    D[Existing GFA] --> E[Reference path validation]
-    C --> F[VG deconstruct + Giraffe indexing]
+    D[Existing GFA] --> E[Automatic reference matching]
+    C --> F[VG deconstruct and Giraffe indexing]
     E --> F
     G[Paired-end FASTQ] --> H[VG Giraffe alignment]
     F --> H
-    H --> I[Diploid variant calling + filtering]
+    H --> I[Diploid variant calling and filtering]
     I --> J[WhatsHap phasing]
     J --> K[BCFtools consensus]
     K --> L[Haplotype 1 FASTA]
@@ -67,62 +67,52 @@ flowchart TD
 
 ## Arguments
 
-### Required
+### Inputs
 
-| Flag | Description |
-| :--- | :--- |
-| `--sample` | Unique sample ID; letters, digits, dots, underscores or hyphens |
-| `--r1`, `-1` | Forward FASTQ |
-| `--r2`, `-2` | Reverse FASTQ |
-| `--reference`, `-ref` | Reference haploid FASTA |
-| `--output`, `-o` | Sample-specific output directory |
-| `--genomes`, `-g` | Source haplotype FASTA directory (**choose one**) |
-| `--gfa` | Existing GFA or GFA.gz (**choose one**) |
+| Flag | Requirement | Description |
+| :--- | :--- | :--- |
+| `--sample` | Required | Unique sample ID |
+| `--r1`, `-1` | Required | Forward FASTQ |
+| `--r2`, `-2` | Required | Reverse FASTQ |
+| `--reference`, `-ref` | Required | Haploid reference FASTA |
+| `--output`, `-o` | Required | Sample-specific output directory |
+| `--genomes`, `-g` | Choose one | Haplotype FASTA directory |
+| `--gfa` | Choose one | Existing GFA or GFA.gz |
+| `--threads`, `-t` | Optional | CPUs for multithreaded tools; default 16 or fewer if necessary |
 
-### Optional
+### Scientific parameters (optional)
+
+All scientific parameters have defaults matching the original PACHA workflow. Override only those you wish to change.
+
+**Pangenome construction** (only with `--genomes`)
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--threads`, `-t` | 16¹ | CPUs per graph/index and sample task |
-| `--sample-threads`, `-at` | Same as threads | Override sample-stage CPUs |
-| `--reference-prefix` | Empty | Exact prefix for GFA reference paths |
-| `--executor` | auto | auto, local or slurm |
-| `--dry-run` | Off | Validate input layout and print plan |
-| `--validate-genomes` | Off | Validate all source FASTA chromosome names |
-| `--prepare-parallel` | 8 | Concurrent FASTA preparation tasks |
-| `--graph-parallel` | 1 | Concurrent chromosome graph tasks |
-| `--local-cpus`, `--local-memory` | Automatic / unset | Local resource budgets |
-| `--mem`, `--time` | Stage-specific | Resource requests |
-| `--stage-mem`, `--stage-time` | Unset | Override resources using STAGE=VALUE |
-| `--mode`, `-m` | graph | Graph workflow (VCF mode reserved) |
+| `--segment-length` | 20000 | PGGB segment length (bp) |
+| `--mapping-identity` | 90 | PGGB mapping identity (%) |
+| `--poa-preset` | asm20 | Partial-order alignment preset |
+| `--min-match` | 47 | Minimum exact match length |
+| `--poa-length` | 10000,15000 | POA block lengths |
+| `--poa-padding` | 0.03 | POA padding fraction |
 
-¹ Capped by available CPUs for local execution. Run `PACHA --help` for all advanced options, including scheduler resource options.
+**Read alignment and variant filtering**
 
-### Scientific parameters
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--min-aln-identity` | 0.90 | Minimum normalized substitution-based alignment score |
+| `--min-mapq` | 20 | Minimum mapping quality |
+| `--min-qual` | 20 | Minimum variant QUAL |
+| `--min-gq` | 20 | Minimum genotype quality |
+| `--min-depth` | 5 | Minimum genotype read depth |
 
-| Flag | Default |
-| :--- | :--- |
-| `--segment-length` | 20000 |
-| `--mapping-identity` | 90 |
-| `--poa-preset` | asm20 |
-| `--min-match` | 47 |
-| `--poa-length` | 10000,15000 |
-| `--poa-padding` | 0.03 |
-| `--min-aln-identity` | 0.90 |
-| `--min-mapq` | 20 |
-| `--min-qual` | 20 |
-| `--min-gq` | 20 |
-| `--min-depth` | 5 |
+For example, append `--min-mapq 30 --min-gq 30 --min-depth 10` to either command to apply stricter filtering.
 
-The first six parameters apply only to PGGB construction.
+## Inputs and reference matching
 
-## Input requirements
-
-- Paired-end reads from one diploid individual. Filenames need not follow a naming convention; merge sequencing lanes beforehand.
-- Source assemblies: one FASTA per haplotype, with matching chromosome identifiers and orientations. The selected reference is included exactly once by file identity.
-- Existing GFA: a VG-compatible graph with embedded sequences and full-length reference P paths or W walks. For W walks use the PanSN sample#haplotype# prefix. Reference path sequences must match the supplied FASTA exactly, and reference path overlaps must be zero or unspecified. Fragmented reference walks are not supported.
-- The original GFA is never modified. PACHA still deconstructs the supplied graph and builds Giraffe indexes from the graph-derived VCF and reference; this indexing runs separately for each output directory.
-- Keep inputs unchanged during execution. Use sufficient disk space and memory.
+- **Reads:** one diploid individual; arbitrary FASTQ filenames are accepted. Merge sequencing lanes beforehand.
+- **Assemblies:** one FASTA per haplotype, with matching chromosome identifiers and orientations. PACHA includes the selected reference exactly once by file identity.
+- **GFA:** VG-compatible, sequence-resolved graph with full-length P paths or W walks. PACHA automatically matches reference chromosome names and exact sequences, first trying plain chromosome names, then complete PanSN (`sample#haplotype#chromosome`) groups. Fragmented or nonzero-overlap reference paths are unsupported. If multiple matching groups follow different graph walks, PACHA fails rather than choosing arbitrarily; name the intended paths exactly as the reference FASTA chromosomes.
+- The input GFA is never modified. PACHA still deconstructs the supplied graph and builds Giraffe indexes from the graph-derived VCF and reference in each output directory.
 
 ## Results
 
@@ -135,7 +125,6 @@ results/Sample01/
 ├── 04_variants/Sample01/
 ├── 05_phasing/Sample01/
 ├── 06_consensus/Sample01/
-├── logs/
 └── results/
     ├── Sample01_hap1.fa.gz
     ├── Sample01_hap2.fa.gz
@@ -143,9 +132,9 @@ results/Sample01/
     └── _SUCCESS
 ```
 
-The final FASTAs include FASTA indexes. Phased VCF, BAM and phase-block statistics are retained. Repeating the same command after previous tasks have stopped resumes completed stages. Use a new output directory when inputs, scientific settings or executable version change.
+The final FASTAs include indexes; the phased VCF, BAM and phase-block statistics are retained. In GFA mode, `02_index/reference_paths.json` records the selected graph paths. Rerun the same command after previous processes have stopped to resume completed stages. Use a new output directory if inputs, scientific parameters or PACHA version change.
 
-**Interpretation:** PACHA produces reference-filled consensus sequences, not validated chromosome-wide biological haplotypes. Short reads generally resolve local phase blocks only; their orientation may switch. Uncalled and unphased heterozygous sites retain reference bases. Graph-to-VCF reconstruction may lose complex variation, and novel alleles absent from the graph may be missed.
+**Scientific interpretation:** PACHA produces reference-filled consensus sequences, not validated chromosome-wide biological haplotypes. Short reads generally resolve local phase blocks whose orientation may switch. Uncalled and unphased heterozygous sites retain reference bases. Graph-to-VCF reconstruction may lose complex variation, and novel alleles absent from the graph may be missed.
 
 ## Tests
 
@@ -153,4 +142,4 @@ The final FASTAs include FASTA indexes. Phased VCF, BAM and phase-block statisti
 python -m unittest discover -s tests -v
 ```
 
-Real scientific integration requires the installed bioinformatics tools.
+Scientific integration requires installed bioinformatics tools.
