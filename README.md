@@ -8,7 +8,7 @@ PACHA reconstructs two haplotype FASTAs per sample from short reads using a shar
 
 Both modes infer haplotypes from existing pangenome variation; neither discovers novel sequence alleles absent from its pangenome.
 
-| Feature | Graph (VG + WhatsHap) | VCF-graph (PanGenie) |
+| Feature | Graph-Pangenome | VCF-Pangenome |
 |---|---|---|
 | Evidence | Paired-end read alignments | k-mer counts and panel haplotypes |
 | Genotyping | Read-supported graph traversals | Haplotype-aware inference (HMM) |
