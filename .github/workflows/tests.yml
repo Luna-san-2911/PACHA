@@ -2,10 +2,10 @@ name: PACHA unit tests
 on:
   push:
     branches: [main]
-    paths: [PACHA, 'tests/**', environment.yml, '.github/workflows/tests.yml']
+    paths: [PACHA, 'tests/**', 'vcfmerging/**', environment.yml, '.github/workflows/tests.yml']
   pull_request:
     branches: [main]
-    paths: [PACHA, 'tests/**', environment.yml, '.github/workflows/tests.yml']
+    paths: [PACHA, 'tests/**', 'vcfmerging/**', environment.yml, '.github/workflows/tests.yml']
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

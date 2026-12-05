@@ -12,3 +12,8 @@ dependencies:
   - bcftools>=1.20,<2
   - htslib>=1.20,<2
   - whatshap>=2,<3
+  - pangenie=4.2.1
+  - snakemake-minimal>=8,<9
+  - minimap2>=2.26,<3
+  - bedtools>=2.30,<3
+  - pyfaidx>=0.8,<1
