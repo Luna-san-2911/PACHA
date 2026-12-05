@@ -499,7 +499,7 @@ class PipelineTests(unittest.TestCase):
                                "P\tOther#1#chr1\t4+\t*\nP\tOther#1#chr2\t2+\t*\n")
         result, mapping = self.select_reference(graph)
         self.assertEqual(mapping, {"chr1": "chr1", "chr2": "chr2"})
-        self.assertIn("P\tPACHA_REF#1#chr1\t1+\t*\n", result)
+        self.assertIn("P\tPACHA_REF#chr1\t1+\t*\n", result)
         self.assertNotIn(p.CANDIDATE_PREFIX, result)
 
     def test_auto_reference_matches_pansn_and_walks(self):
@@ -508,8 +508,8 @@ class PipelineTests(unittest.TestCase):
         original = graph.read_bytes()
         result, mapping = self.select_reference(graph)
         self.assertEqual(mapping, {"chr1": "Ref#1#chr1", "chr2": "Ref#1#chr2"})
-        self.assertIn("P\tPACHA_REF#1#chr1\t1+\t0M\n", result)
-        self.assertIn("P\tPACHA_REF#1#chr2\t2-\t*\n", result)
+        self.assertIn("P\tPACHA_REF#chr1\t1+\t0M\n", result)
+        self.assertIn("P\tPACHA_REF#chr2\t2-\t*\n", result)
         self.assertNotIn(p.CANDIDATE_PREFIX, result)
         self.assertEqual(graph.read_bytes(), original)
 
@@ -518,7 +518,7 @@ class PipelineTests(unittest.TestCase):
                                "W\tRef\t1\tchr1\t0\t4\t<3\nP\tRef#1#chr2\t2+\t*\n")
         result, mapping = self.select_reference(graph)
         self.assertEqual(mapping["chr1"], "Ref#1#chr1")
-        self.assertIn("P\tPACHA_REF#1#chr1\t3-\t*\n", result)
+        self.assertIn("P\tPACHA_REF#chr1\t3-\t*\n", result)
 
     def test_auto_reference_rejects_incomplete_and_mismatched_paths(self):
         for paths, message in [
@@ -527,7 +527,7 @@ class PipelineTests(unittest.TestCase):
             ("P\tchr1\t1+\t2M\nP\tchr2\t2+\t*\n", "No complete"),
             ("W\tA\t1\tchr1\t1\t4\t>1\nP\tA#1#chr2\t2+\t*\n", "No complete"),
             ("P\tchr1\t3+\t*\nP\tchr2\t2+\t*\n", "do not match"),
-            ("P\tPACHA_REF#1#chr1\t1+\t*\n", "reserved PACHA"),
+            ("P\tPACHA_REF#chr1\t1+\t*\n", "reserved PACHA"),
         ]:
             with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, message):
                 self.select_reference(self.write_gfa(paths))
@@ -582,6 +582,57 @@ class PipelineTests(unittest.TestCase):
         dest = self.root / "reference.gfa"
         p.external_reference_gfa(cfg, dest, self.ref)
         self.assertEqual(p.load(self.root / "reference_paths.json")["chr1"], "Ref#1#chr1")
+        # Verify the final aliases are not silently renamed as haplotype paths.
+        expected = {p.EXTERNAL_REF_PREFIX + chrom: digest
+                    for chrom, digest in p.fasta_digests(self.ref).items()}
+        self.assertEqual(p.graph_path_digests(dest, p.EXTERNAL_REF_PREFIX), expected)
+
+    def test_built_graph_reference_aliases(self):
+        cfg = self.config()
+        work = self.root / "built"
+        work.mkdir()
+        records = ["H\tVN:Z:1.1", "S\t1\tAAGC", "S\t2\tTGCA"]
+        for genome in cfg["genomes"]:
+            for chrom, node in (("chr1", "1"), ("chr2", "2")):
+                records.append(f"P\t{genome['id']}#1#{chrom}\t{node}+\t*")
+        def fake_run(cmd, stdout=None, **kwargs):
+            if cmd[:2] == ["odgi", "view"]:
+                pathlib.Path(stdout).write_text("\n".join(records) + "\n")
+        with patch.object(p, "completed", return_value=work), \
+             patch.object(p, "run", side_effect=fake_run):
+            p.built_reference_gfa(cfg, work, 1)
+        result = (work / "reference.gfa").read_text()
+        for record in records:
+            self.assertIn(record + "\n", result)
+        self.assertIn("P\tPACHA_REF#chr1\t1+\t*\n", result)
+        self.assertIn("P\tPACHA_REF#chr2\t2+\t*\n", result)
+        self.assertNotIn("PACHA_REF#1#", result)
+
+    @unittest.skipUnless(shutil.which("vg"), "requires installed VG")
+    def test_real_vg_deconstruct_reference_alias(self):
+        # A small connected graph with a single SNP bubble.
+        reference = self.root / "single.fa"
+        reference.write_text(">chr1\nAACGCC\n")
+        pathlib.Path(str(reference) + ".fai").write_text("chr1\t6\t6\t6\t7\n")
+        graph = self.root / "bubble.gfa"
+        graph.write_text(
+            "H\tVN:Z:1.1\n"
+            "S\t1\tAAC\nS\t2\tG\nS\t3\tT\nS\t4\tCC\n"
+            "L\t1\t+\t2\t+\t0M\nL\t1\t+\t3\t+\t0M\n"
+            "L\t2\t+\t4\t+\t0M\nL\t3\t+\t4\t+\t0M\n"
+            "P\tRef#1#chr1\t1+,2+,4+\t*\n"
+            "P\tOther#1#chr1\t1+,3+,4+\t*\n")
+        cfg = self.config(self.gfa_args(graph) + ["--reference", str(reference)])
+        dest = self.root / "reference.gfa"
+        p.external_reference_gfa(cfg, dest, reference)
+        result = p.capture(["vg", "deconstruct", "-C", "-P", p.EXTERNAL_REF_PREFIX,
+                            "-t", "1", dest])
+        self.assertIn("##contig=<ID=chr1,length=6>", result)
+        records = [line.split("\t") for line in result.splitlines() if line and not line.startswith("#")]
+        self.assertTrue(records, "Expected a SNP bubble in the deconstructed VCF")
+        self.assertTrue(all(record[0] == "chr1" for record in records))
+        header = next(line for line in result.splitlines() if line.startswith("#CHROM"))
+        self.assertTrue({"Ref", "Other"}.issubset(header.split("\t")[9:]))
 
 
 if __name__ == "__main__":

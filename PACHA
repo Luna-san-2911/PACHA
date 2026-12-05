@@ -508,16 +508,19 @@ def built_reference_gfa(cfg, work, threads):
                     require(fields[1] not in found, f"Duplicate graph path {fields[1]}")
                     found.add(fields[1])
                 if fields[1].startswith(ref_id + "#1#"):
-                    fields[1] = "REF#1#" + fields[1].split("#", 2)[2]
+                    fields[1] = EXTERNAL_REF_PREFIX + fields[1].split("#", 2)[2]
                     copied.add(fields[1])
                     out.write("\t".join(fields) + "\n")
     require(found == expected, f"Missing input graph paths: {sorted(expected-found)}")
-    require(copied == {"REF#1#" + c for c in cfg["chromosomes"]}, "Missing reference graph paths")
+    require(copied == {EXTERNAL_REF_PREFIX + c for c in cfg["chromosomes"]}, "Missing reference graph paths")
     return ["merged.og", "merged.gfa", "reference.gfa"]
 
 
-EXTERNAL_REF_PREFIX = "PACHA_REF#1#"
-CANDIDATE_PREFIX = "PACHA_CANDIDATE#1#"
+# VG 1.63.1 interprets sample#haplotype#contig P-lines as haplotypes
+# unless the sample is declared in an RS header, adding a phase-block suffix.
+# Use unambiguous sample#contig reference names and generic candidate names.
+EXTERNAL_REF_PREFIX = "PACHA_REF#"
+CANDIDATE_PREFIX = "PACHA_CANDIDATE_"
 
 
 def sequence_digests(stream):
@@ -545,8 +548,8 @@ def fasta_digests(path):
         return sequence_digests(stream)
 
 
-def graph_path_digests(graph):
-    cmd = ["vg", "paths", "-x", str(graph), "-F", "-Q", CANDIDATE_PREFIX]
+def graph_path_digests(graph, prefix=CANDIDATE_PREFIX):
+    cmd = ["vg", "paths", "-x", str(graph), "-F", "-Q", prefix]
     print("+", shlex.join(cmd), flush=True)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
         try:
@@ -678,7 +681,7 @@ def index_graph(cfg, work, index, threads):
         graph_files = ["reference.gfa", "reference_paths.json"]
     else:
         graph_files = built_reference_gfa(cfg, work, threads)
-        prefix = "REF#1#"
+        prefix = EXTERNAL_REF_PREFIX
     run(["vg", "deconstruct", "-C", "-P", prefix, "-t", threads, work / "reference.gfa"],
         stdout=work / "deconstructed.vcf")
     vcf = work / "pangenome.vcf.gz"
