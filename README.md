@@ -4,6 +4,21 @@
 
 PACHA reconstructs two reference-based haplotype FASTAs per sample using a shared pangenome. Build the pangenome automatically from assemblies or supply an existing graph. The first sample creates the index; subsequent samples reuse it.
 
+## Complementary workflows
+
+Graph mode uses read-supported variant calling and phasing. VCF-graph mode uses a fixed haplotype panel for computationally efficient genotyping and phasing at population scale.
+
+```mermaid
+flowchart TD
+    A[Initial haplotype panel] --> B[Graph mode + independent discovery]
+    B --> C{Diversity plateau?}
+    C -->|No| D[Add validated new haplotypes]
+    D --> B
+    C -->|Yes| E[VCF-graph population inference]
+```
+
+The current graph mode calls variation represented in the graph, not novel alleles absent from it ([VG variant calling](https://github.com/vgteam/vg/blob/v1.63.1/README.md#calling-variants-using-read-support)). Enrich the panel with independently validated assemblies or phased novel variants; use a new project for each expanded panel.
+
 ## Installation
 
 A single Conda environment (`pacha`) provides all dependencies for both modes on Linux x86-64. Miniforge or another Conda distribution with the libmamba solver is recommended.
@@ -100,25 +115,37 @@ Both modes publish two compressed, indexed FASTAs and a summary per sample; inte
 | `--output` | Yes | Population project directory |
 | `--threads` | No | CPU threads (default: up to 16) |
 
-### Scientific parameters
+### Scientific parameters (optional)
 
-| Mode / step | Flag | Default |
-|---|---|---|
-| Graph / PGGB | `--segment-length` | 20000 |
-| | `--mapping-identity` | 90 |
-| | `--poa-preset` | asm20 |
-| | `--min-match` | 47 |
-| | `--poa-length` | 10000,15000 |
-| | `--poa-padding` | 0.03 |
-| Graph / sample | `--min-aln-identity` | 0.90 |
-| | `--min-mapq` | 20 |
-| | `--min-qual` | 20 |
-| | `--min-gq` | 20 |
-| | `--min-depth` | 5 |
-| VCF-graph / assembly construction | `--asm-preset` | asm20 |
-| VCF-graph / PanGenie index | `--kmer-size` | 31 |
+**Graph pangenome construction**
 
-PGGB options only apply when constructing a GFA. VCF-graph uses the original VCF-merging panel filters and **no additional target-sample filtering**. PanGenie is pinned to **v4.2.1**, uses native Viterbi phasing (`-p`), and automatically decompresses R1 temporarily. Its native handling of unavailable k-mers, missing calls and variants near chromosome ends remains unchanged.
+| Flag | Default |
+|---|---|
+| `--segment-length` | 20000 |
+| `--mapping-identity` | 90 |
+| `--poa-preset` | asm20 |
+| `--min-match` | 47 |
+| `--poa-length` | 10000,15000 |
+| `--poa-padding` | 0.03 |
+
+**Graph variant calling**
+
+| Flag | Default |
+|---|---|
+| `--min-aln-identity` | 0.90 |
+| `--min-mapq` | 20 |
+| `--min-qual` | 20 |
+| `--min-gq` | 20 |
+| `--min-depth` | 5 |
+
+**VCF-graph pangenome construction**
+
+| Flag | Default |
+|---|---|
+| `--asm-preset` | asm20 |
+| `--kmer-size` | 31 |
+
+Override any applicable default as needed. Assembly construction parameters apply only with `--genomes`; k-mer size applies to both VCF-graph inputs. VCF-graph retains the original panel construction filters and adds no target-sample filtering. PanGenie v4.2.1 performs native Viterbi phasing; R1 is decompressed automatically when necessary.
 
 ## Interpretation and provenance
 

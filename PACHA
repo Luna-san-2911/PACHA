@@ -145,10 +145,10 @@ def parser():
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--version", action="version", version=f"PACHA {VERSION}")
     inputs = p.add_argument_group("Inputs")
-    inputs.add_argument("--mode", choices=("graph", "vcf-graph"), default="graph", help="Scientific method")
+    inputs.add_argument("--mode", choices=("graph", "vcf-graph"), default="graph", help="Read-supported variant calling (graph) or panel-based genotyping (vcf-graph)")
     inputs.add_argument("--sample", required=True, help="Sample ID (one diploid individual)")
     # Numeric short options confuse argparse when parsing negative numbers.
-    inputs.add_argument("--r1", type=Path, required=True, help="Forward paired-end FASTQ")
+    inputs.add_argument("--r1", type=Path, required=True, help="Forward FASTQ (R1)")
     inputs.add_argument("--r2", type=Path, help="Reverse FASTQ (required for graph; not accepted in vcf-graph)")
     source = inputs.add_mutually_exclusive_group(required=True)
     source.add_argument("-g", "--genomes", type=Path, help="Directory of chromosome-level haplotype FASTAs")
@@ -159,7 +159,8 @@ def parser():
     inputs.add_argument("-o", "--output", type=Path, required=True, help="Population project directory")
     p.add_argument("-t", "--threads", type=positive, default=min(16, available_cpus()),
                    help="CPUs for multithreaded tools")
-    build = p.add_argument_group("PGGB graph construction (only with --genomes)")
+    build = p.add_argument_group("Graph pangenome construction",
+                                 "Applies only with --genomes in graph mode.")
     build.add_argument("--segment-length", type=positive, default=20000, help="PGGB segment length in bp")
     build.add_argument("--mapping-identity", type=float, default=90, help="PGGB mapping identity in percent")
     build.add_argument("--poa-preset", choices=("asm5", "asm10", "asm15", "asm20"), default="asm20",
@@ -167,16 +168,18 @@ def parser():
     build.add_argument("--min-match", type=positive, default=47, help="PGGB minimum exact match length")
     build.add_argument("--poa-length", default="10000,15000", help="PGGB POA block lengths")
     build.add_argument("--poa-padding", type=float, default=0.03, help="PGGB POA padding fraction")
-    filtering = p.add_argument_group("Read alignment and variant filtering")
+    filtering = p.add_argument_group("Graph variant calling",
+                                     "Read alignment and variant filtering in graph mode.")
     filtering.add_argument("--min-aln-identity", type=float, default=0.90,
                            help="Minimum normalized substitution-based alignment score (0 to 1)")
     filtering.add_argument("--min-mapq", type=int, default=20, help="Minimum mapping quality")
     filtering.add_argument("--min-qual", type=float, default=20, help="Minimum variant QUAL")
     filtering.add_argument("--min-gq", type=int, default=20, help="Minimum genotype quality")
     filtering.add_argument("--min-depth", type=int, default=5, help="Minimum genotype read depth")
-    vcf = p.add_argument_group("VCF-graph construction (PanGenie)")
+    vcf = p.add_argument_group("VCF-graph pangenome construction",
+                               "Assembly alignment with --genomes; k-mer indexing for either VCF-graph input.")
     vcf.add_argument("--asm-preset", choices=("asm5", "asm10", "asm20"), default="asm20", help="Assembly alignment preset")
-    vcf.add_argument("--kmer-size", type=positive, default=31, help="PanGenie k-mer length")
+    vcf.add_argument("--kmer-size", type=positive, default=31, help="K-mer length for PanGenie indexing")
     return p
 
 
