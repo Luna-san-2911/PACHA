@@ -1,4 +1,5 @@
 # PACHA
+<img width="4016" height="1890" alt="PACHA_workflow_v2" src="https://github.com/user-attachments/assets/ccf283da-e78e-4125-90a8-8e73bfd2912c" />
 
 **Pangenome-aware chromosome level haplotype assembler**
 
