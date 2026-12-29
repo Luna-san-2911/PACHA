@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   unit:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, instabox]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4

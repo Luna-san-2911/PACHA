@@ -17,7 +17,7 @@ permissions:
   contents: read
 jobs:
   install:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, instabox]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
